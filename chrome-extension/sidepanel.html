@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>影流控制台</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand-mark">✦</div>
+      <div class="brand-copy">
+        <strong>影流控制台</strong>
+        <span>MF-Maker Companion</span>
+      </div>
+      <button id="refresh-all" class="icon-button" title="刷新">↻</button>
+    </header>
+
+    <main>
+      <section class="connection-row">
+        <span id="connection-dot" class="status-dot status-dot--idle"></span>
+        <span id="connection-text">正在查找已登录页面…</span>
+      </section>
+
+      <section class="project-shell">
+        <label for="project-select">当前项目</label>
+        <select id="project-select" disabled>
+          <option>载入中…</option>
+        </select>
+        <p id="project-id" class="mono muted">PROJECT / —</p>
+      </section>
+
+      <section class="stats-grid">
+        <article class="stat-card">
+          <span>今日费用</span>
+          <strong id="stat-cost">—</strong>
+          <small>当前项目</small>
+        </article>
+        <article class="stat-card">
+          <span>计费任务</span>
+          <strong id="stat-jobs">—</strong>
+          <small id="stat-type">图片 — · 视频 —</small>
+        </article>
+      </section>
+
+      <nav class="tabs" aria-label="创作功能">
+        <button class="tab is-active" data-tab="image">生图</button>
+        <button class="tab" data-tab="video">图转视频</button>
+        <button class="tab" data-tab="assets">素材库</button>
+        <button class="tab" data-tab="jobs">任务</button>
+      </nav>
+
+      <section id="panel-image" class="panel is-active">
+        <div class="section-heading">
+          <div><strong>参考图片</strong><span id="image-reference-count">已选 0 张</span></div>
+          <button id="clear-references" class="text-button">清空</button>
+        </div>
+        <div id="image-reference-grid" class="asset-grid asset-grid--compact"></div>
+
+        <label class="field">
+          <span>画面描述</span>
+          <textarea id="image-prompt" rows="6" placeholder="描述希望生成的画面，可结合上方参考图…"></textarea>
+        </label>
+
+        <div class="form-grid">
+          <label class="field"><span>模型</span><select id="image-model"></select></label>
+          <label class="field"><span>分辨率</span><select id="image-resolution"></select></label>
+          <label class="field"><span>比例</span><select id="image-ratio"></select></label>
+          <label class="field"><span>质量</span><select id="image-quality"><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
+        </div>
+
+        <button id="create-image" class="primary-button">✦ 生成图片</button>
+      </section>
+
+      <section id="panel-video" class="panel">
+        <div class="section-heading">
+          <div><strong>源图片</strong><span>可直接选择刚生成的图片</span></div>
+        </div>
+        <div id="video-source-card" class="source-card source-card--empty">尚未选择源图片</div>
+        <button id="choose-video-source" class="secondary-button">从生成结果或素材中选择</button>
+
+        <label class="field">
+          <span>镜头与动作描述</span>
+          <textarea id="video-prompt" rows="6" placeholder="描述镜头运动、角色动作、环境变化和声音…"></textarea>
+        </label>
+
+        <div class="form-grid">
+          <label class="field"><span>模型</span><select id="video-model"></select></label>
+          <label class="field"><span>清晰度</span><select id="video-resolution"></select></label>
+          <label class="field"><span>比例</span><select id="video-ratio"></select></label>
+          <label class="field"><span>时长</span><input id="video-duration" type="number" min="4" max="30" value="5" /></label>
+        </div>
+        <label class="switch-row"><input id="video-audio" type="checkbox" checked /><span>同时生成声音</span></label>
+        <button id="create-video" class="primary-button">▶ 生成视频</button>
+      </section>
+
+      <section id="panel-assets" class="panel">
+        <div class="upload-box">
+          <label class="file-picker">
+            <input id="asset-file" type="file" accept="image/*,video/*,audio/*" />
+            <span>选择要上传的文件</span>
+          </label>
+          <input id="asset-tags" type="text" placeholder="标签，可用逗号分隔" />
+          <button id="upload-asset" class="secondary-button">上传到当前项目</button>
+        </div>
+        <div class="section-heading">
+          <div><strong>项目素材</strong><span id="asset-count">—</span></div>
+          <div class="inline-filters">
+            <select id="asset-type-filter"><option value="image">图片</option><option value="video">视频</option><option value="audio">音频</option></select>
+          </div>
+        </div>
+        <div id="asset-library-grid" class="asset-grid"></div>
+      </section>
+
+      <section id="panel-jobs" class="panel">
+        <div class="section-heading">
+          <div><strong>最近任务</strong><span>图片与视频分开显示</span></div>
+        </div>
+        <div id="jobs-list" class="jobs-list"></div>
+      </section>
+
+      <div id="source-picker" class="modal" hidden>
+        <div class="modal-card">
+          <div class="section-heading">
+            <div><strong>选择源图片</strong><span>生成结果无需重新上传</span></div>
+            <button id="close-source-picker" class="icon-button">×</button>
+          </div>
+          <div id="source-picker-grid" class="asset-grid"></div>
+        </div>
+      </div>
+    </main>
+
+    <div id="toast" class="toast" hidden></div>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

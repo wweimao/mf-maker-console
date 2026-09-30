@@ -1,0 +1,19 @@
+# DeepSeek Harness web profile overlay; no credentials are needed.
+- insert:
+    - id: mcp-mf-canvas
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: mf_canvas
+        transport: stdio
+        command: 'C:/Program Files/nodejs/node.exe'
+        args:
+          - 'C:/Users/ZJ250701/Documents/AI proxy/mf-maker-console/scripts/agent.mjs'
+          - mcp
+        cwd: 'C:/Users/ZJ250701/Documents/AI proxy/mf-maker-console'
+        toolCallTimeoutMs: 120000
+        failOnStartupError: false
+        reconnect:
+          enabled: true
+          initialDelayMs: 1000
+          maxDelayMs: 30000
+          maxAttempts: 10

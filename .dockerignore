@@ -1,0 +1,16 @@
+node_modules
+dist
+.git
+.next
+.wrangler
+.vite
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+*.log
+*.tsbuildinfo
+*.tar
+*.zip
+coverage
+deploy

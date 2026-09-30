@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "影流控制台 · MF-Maker Companion",
+  "version": "0.2.0",
+  "description": "在已登录的 MF-Maker 页面旁管理项目、素材、生图、视频与项目消耗。",
+  "permissions": ["scripting", "sidePanel", "downloads"],
+  "host_permissions": [
+    "http://192.168.100.16:3000/*",
+    "http://192.168.100.16:9000/*",
+    "http://localhost:3000/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["http://localhost:3000/*"],
+      "js": ["canvas-bridge.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "打开影流控制台"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: http://192.168.100.16:9000 https:;"
+  }
+}

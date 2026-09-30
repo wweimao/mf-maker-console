@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mf-canvas": {
+      "command": "node",
+      "args": ["C:/Users/ZJ250701/Documents/AI proxy/mf-maker-console/scripts/agent.mjs", "mcp"]
+    }
+  }
+}

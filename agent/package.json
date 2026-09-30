@@ -1,0 +1,12 @@
+{
+  "name": "mf-canvas-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.0",
+    "minio": "8.0.7",
+    "yazl": "3.3.1",
+    "zod": "3.25.76"
+  }
+}
