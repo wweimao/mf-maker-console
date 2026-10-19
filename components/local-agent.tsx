@@ -5,6 +5,7 @@ import { requestMakerBridge } from '@/lib/mf-maker-canvas-bridge';
 import { localApi } from '@/lib/local-agent';
 import type { CanvasCommand } from '@/lib/agent-canvas';
 import { serializeCanvas, canvasSyncDecision, describeCanvasDifference } from '@/agent/canvas-document.mjs';
+import { readCanvasForReconcile } from '@/lib/canvas-reconcile';
 
 export function LocalAgentBridge({ connected, projectId, onCanvasCommand }: { connected: boolean; projectId: string; onCanvasCommand: (command: CanvasCommand) => Promise<unknown> }) {
   const handler = useRef(onCanvasCommand);
@@ -55,8 +56,15 @@ type RemoteCanvas = { revision: string; savedAt: string; title?: string; canvas:
 const serialize = (canvas: StoredCanvas) => serializeCanvas(canvas);
 
 export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestore }: { projectId: string; canvasId: string; title: string; canvas: StoredCanvas; onRestore: (canvas: StoredCanvas) => void }) {
-  const serialized = serialize(canvas);
-  const latest = useRef(serialized);
+  const latest = useRef('');
+  const source = useRef(canvas);
+  const serializedSource = useRef<StoredCanvas | undefined>(undefined);
+  const refreshLatest = () => {
+    const prior = serializedSource.current;
+    if (!prior || prior.nodes !== source.current.nodes || prior.edges !== source.current.edges || prior.projectId !== source.current.projectId) {
+      latest.current = serialize(source.current); serializedSource.current = source.current;
+    }
+  };
   const latestTitle = useRef(title);
   const restoreHandler = useRef(onRestore);
   const [open, setOpen] = useState(false);
@@ -67,7 +75,7 @@ export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestor
   const [differences, setDifferences] = useState<string[]>([]);
   const [archiveStatus, setArchiveStatus] = useState('');
   const control = useRef({ ready: false, revision: null as string | null, saved: '', savedTitle: '', conflict: false, busy: false });
-  useLayoutEffect(() => { latest.current = serialized; latestTitle.current = title; restoreHandler.current = onRestore; }, [serialized, title, onRestore]);
+  useLayoutEffect(() => { source.current = canvas; latestTitle.current = title; restoreHandler.current = onRestore; }, [canvas, title, onRestore]);
   useEffect(() => {
     let stopped = false; let timer: ReturnType<typeof setTimeout>;
     const metaKey = `mf-minio-sync/v2/${projectId}/${canvasId}`;
@@ -79,16 +87,19 @@ export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestor
       if (state.busy) return;
       state.busy = true;
       try {
+        refreshLatest();
         if (!state.ready && !state.conflict) {
-          const stored = await localApi<RemoteCanvas | null>(endpoint);
-          if (stopped) return;
+          const initial = await readCanvasForReconcile(() => localApi<RemoteCanvas | null>(endpoint), () => { refreshLatest(); return latest.current; }, () => stopped);
+          if (!initial) return;
+          const stored = initial.remote;
+          const localCanvas = JSON.parse(initial.localSnapshot);
           setRemote(stored);
           state.revision = stored?.revision ?? null;
           state.savedTitle = stored?.title || '';
-          const decision = canvasSyncDecision(JSON.parse(latest.current), stored?.canvas, stored?.revision, window.localStorage.getItem(metaKey), window.localStorage.getItem(baseKey));
+          const decision = canvasSyncDecision(localCanvas, stored?.canvas, stored?.revision, window.localStorage.getItem(metaKey), window.localStorage.getItem(baseKey));
           if (stored && decision === 'conflict') {
             state.conflict = true; setConflict(true); setLabel('画布版本待选择');
-            setDifferences(describeCanvasDifference(JSON.parse(latest.current), stored.canvas));
+            setDifferences(describeCanvasDifference(localCanvas, stored.canvas));
             setNotice('发现实际画布内容差异，请查看下方节点明细后选择版本。');
           } else {
             state.ready = true; state.saved = stored ? serialize(stored.canvas) : '';
@@ -127,6 +138,7 @@ export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestor
 
   function restore() {
     if (!remote || !window.confirm('将用 MinIO 版本恢复当前项目画布。本机当前版本会先保留恢复备份。')) return;
+    refreshLatest();
     window.localStorage.setItem(`mf-canvas-before-restore/${projectId}/${canvasId}/${Date.now()}`, latest.current);
     control.current.ready = false; control.current.conflict = false;
     latest.current = serialize(remote.canvas);

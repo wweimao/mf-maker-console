@@ -6,6 +6,7 @@ test('relative asset URLs resolve to Maker, not localhost, and preserve signed q
   assert.equal(normalizeAssetUrl('/media/a.jpg?signature=a%2Bb'), 'http://192.168.100.16:3000/media/a.jpg?signature=a%2Bb');
   assert.equal(normalizeAssetUrl('https://cdn.example/a.jpg?signature=x'), 'https://cdn.example/a.jpg?signature=x');
   assert.equal(normalizeAssetUrl('javascript:alert(1)'), '');
+  assert.equal(normalizeAssetUrl('/local-api/projects/p/media/a/file'), '/local-api/projects/p/media/a/file');
 });
 
 test('same asset coalesces requests, isolates projects and refreshes failed or expired URLs', async () => {

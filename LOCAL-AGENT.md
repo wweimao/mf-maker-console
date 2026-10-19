@@ -91,10 +91,20 @@ node scripts/agent.mjs request_status --file status-query.json
 
 - `canvases`：列出某项目所有画布及 Agent 预设目标。`canvas_set_target`：确认后设置 Agent 目标，不切换用户观看的画布。
 - `canvas_read`：读取指定画布的节点、连线和参考编号；目标画布可以不是当前正在看的画布。
-- `canvas_create_node`：需要 nodeId、kind（prompt/imageGen/videoGen/assets）、requestId、expectedRevision；可带 title、prompt、position、parameters。素材节点需要同项目 assetId。
-- `canvas_update_node`：指定 nodeId 修改 title/prompt/position/parameters。parameters 支持 model、resolution、ratio、quality、videoMode、duration、generateAudio；素材通过连线引用。
+- `canvas_create_node`：需要 nodeId、kind（prompt/imageGen/videoGen/videoUpscale/assets）、requestId、expectedRevision；可带 title、prompt、position、parameters。素材节点需要同项目 assetId。
+- `canvas_update_node`：指定 nodeId 修改 title/prompt/position/parameters。普通生成支持 model、resolution、ratio、quality、videoMode、duration、generateAudio；视频超分参数见下方。素材通过连线引用。
 - `canvas_connect`：指定 source/target 建立输入连线，disconnect=true 只移除该连线。连线顺序决定引用编号。
-- `canvas_generate`：指定 nodeId、projectId、requestId、expectedRevision、confirmPaid=true，生成一张图片或一个视频。参考从实时连线读取，提示词包含尚未失焦保存的输入草稿。提交前再次核对节点内容并锁定任务，结果只回到同一节点。
+- `canvas_generate`：指定 nodeId、projectId、canvasId、requestId、expectedRevision、confirmPaid=true，生成图片、视频或执行视频超分。参考从实时连线读取，提示词包含尚未失焦保存的输入草稿。提交前再次核对节点内容并锁定任务，结果只回到同一节点。
+
+### Agent 视频超清／超分
+
+创建 `kind=videoUpscale`，连接一个同项目、已完成的视频素材节点或视频生成结果，使用 `models.videoSuperResolution` 返回且已适配的模型。超分不需要提示词，也不重新生成源视频；不提供无节点的付费超分工具。
+
+节点 parameters 支持：model；resolution（裁切 480p/720p）；ratio（source 或 16:9/9:16/1:1/4:3/3:4/21:9）；outputResolution（720p/1080p）；outputFps（整数 30–60）；outputBitrate（low/medium/high）；upscaleZoom、cropX、cropY（0–100，默认 0/50/50）；enhanceStyle（hd/natural）；scene（common/ugc/short_series/aigc/old_film）；bitDepth（8/10/12）。场景仅基础增强模型使用，色深仅专业增强模型使用；720p 裁切只能输出 1080p。
+
+浏览器在 prepare 和 claim 时自动只读获取源视频尺寸，包括非当前可见的目标画布；Agent 不传素材 URL、裁切像素对象或 upscaleSourceMetadata。源视频不可读、过小、归属错误、模型未开放或节点已改变时不会提交。ratio=source 为沿用前端的最近预设比例，并非任意原始比例。
+
+例：创建节点时传 `parameters: {resolution: "480p", ratio: "source", outputResolution: "1080p", outputFps: 30, outputBitrate: "high"}`，再连源视频。每次操作前重读目标画布 revision；只有明确授权后调用 canvas_generate。用 request_status 跟踪原 requestId，或 jobs 的 `type=video_super_resolution` 分页核对；失败/进度/结果留在原节点，成功输出以 video 类型归档 MinIO。网关重启后继续查询已知任务，unknown 不换 ID 重试。
 
 以上操作都须提供 projectId，目标项目必须正在 Chrome 画布中打开；不会自动切换或修改其他项目。目标画布按明确的 canvasId 读写 MinIO，不依赖当前可见画布。如果多个标签打开同一项目，会固定使用其中一个在线标签，避免命令散落到不同画布副本。请尽量只保留一个创作标签。
 

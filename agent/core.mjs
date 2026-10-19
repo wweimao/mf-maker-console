@@ -22,15 +22,17 @@ export function validateCanvas(projectId, canvas) {
   return canvas;
 }
 export async function validateGeneration(type, input, read) {
+  check(['image', 'video', 'video_super_resolution'].includes(type), '任务类型错误');
   const projectId = identifier(input.projectId);
   identifier(input.requestId);
   check(input.confirmPaid === true, '生成会按该项目计费，必须显式设置 confirmPaid: true');
-  check(typeof input.prompt === 'string' && input.prompt.trim().length > 0 && input.prompt.length <= 50000, '提示词不能为空或过长');
+  check(typeof input.prompt === 'string' && (type === 'video_super_resolution' ? input.prompt === '' : input.prompt.trim().length > 0 && input.prompt.length <= 50000), '提示词不能为空或过长；视频超分不使用提示词');
   const projects = await read('/projects');
   check(Array.isArray(projects) && projects.some((p) => p.id === projectId), '当前登录账号无此项目权限', 403);
   const models = await read('/generation/models');
-  const model = models?.[type]?.find((m) => m.id === input.model);
+  const model = models?.[type === 'video_super_resolution' ? 'videoSuperResolution' : type]?.find((m) => m.id === input.model);
   check(model, '所选模型未开放，请先读取 models');
+  if (type === 'video_super_resolution') return validateUpscaleGeneration(input, model, read);
   check(!model.promptMaxLength || input.prompt.length <= model.promptMaxLength, '提示词超过所选模型长度上限');
   const p = { ...input.parameters };
   const common = ['resolution', 'ratio', 'referenceImageAssetIds'];
@@ -76,6 +78,33 @@ export async function validateGeneration(type, input, read) {
     check(Number(match[2]) >= 1 && Number(match[2]) <= refs[mediaType].length, `${match[0]} 没有对应的参考素材`);
   }
   return { type, prompt: input.prompt, model: model.id, parameters: p };
+}
+
+async function validateUpscaleGeneration(input, model, read) {
+  const p = { ...input.parameters };
+  const modelIds = ['mediakit:enhance-video-generative', 'mediakit:enhance-video', 'mediakit:enhance-video-professional'];
+  check(modelIds.includes(model.id), '当前视频超分模型尚未适配');
+  const allowed = ['sourceVideoAssetId', 'crop', 'sourceScale', 'resolution', 'ratio', 'outputResolution', 'outputFps', 'outputBitrate', ...(model.id === modelIds[1] ? ['enhanceStyle', 'scene'] : model.id === modelIds[2] ? ['enhanceStyle', 'bitDepth'] : [])];
+  check(Object.keys(p).every(key => allowed.includes(key)), '包含未支持的超分参数');
+  const sourceAssetId = identifier(input.sourceAssetId);
+  check(p.sourceVideoAssetId === sourceAssetId, '视频超分来源编号不一致');
+  const asset = await read(`/projects/${input.projectId}/assets/${sourceAssetId}`);
+  check(asset?.id === sourceAssetId && asset.projectId === input.projectId && asset.type === 'video', '源视频不存在、类型不匹配或属于其他项目');
+  check(['480p', '720p'].includes(p.resolution), '裁切分辨率须为 480p 或 720p');
+  check(['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'].includes(p.ratio), '裁切比例无效');
+  check((p.resolution === '480p' ? ['720p', '1080p'] : ['1080p']).includes(p.outputResolution), '超分输出分辨率与裁切分辨率不匹配');
+  check(Number.isInteger(p.outputFps) && p.outputFps >= 30 && p.outputFps <= 60, '超分帧率须在 30–60 FPS 之间');
+  check(['low', 'medium', 'high'].includes(p.outputBitrate), '超分码率无效');
+  check(typeof p.sourceScale === 'number' && Number.isFinite(p.sourceScale) && p.sourceScale > 0 && p.sourceScale <= 1, '源视频缩放无效');
+  const crop = p.crop;
+  check(crop && typeof crop === 'object' && !Array.isArray(crop) && Object.keys(crop).length === 4 && ['x', 'y', 'width', 'height'].every(key => Number.isSafeInteger(crop[key]) && crop[key] % 2 === 0 && crop[key] >= (['width', 'height'].includes(key) ? 2 : 0)), '视频裁切须为非负偶数坐标和正偶数尺寸');
+  const [rw, rh] = p.ratio.split(':').map(Number); const short = p.resolution === '480p' ? 480 : 720;
+  const even = n => Math.round(n / 2) * 2;
+  check(crop.width === (rw >= rh ? even(short * rw / rh) : short) && crop.height === (rw >= rh ? short : even(short * rh / rw)), '裁切尺寸与比例、分辨率不一致');
+  if (model.id !== modelIds[0]) check(['hd', 'natural'].includes(p.enhanceStyle), '增强风格无效');
+  if (model.id === modelIds[1]) check(['common', 'ugc', 'short_series', 'aigc', 'old_film'].includes(p.scene), '增强场景无效');
+  if (model.id === modelIds[2]) check([8, 10, 12].includes(p.bitDepth), '输出色深无效');
+  return { type: 'video_super_resolution', prompt: '', model: model.id, sourceAssetId, parameters: p };
 }
 
 /** Commands are claimed once; even a lost response never replays a paid POST. */

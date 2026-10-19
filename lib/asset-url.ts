@@ -2,6 +2,7 @@ export const makerOrigin = 'http://192.168.100.16:3000';
 
 export function normalizeAssetUrl(value?: string) {
   if (!value?.trim()) return '';
+  if (/^\/local-api\/projects\/[\w-]+\/media\/[\w-]+\/file$/.test(value)) return value;
   try {
     const url = new URL(value, `${makerOrigin}/`);
     return ['http:', 'https:', 'blob:', 'data:'].includes(url.protocol) ? url.href : '';

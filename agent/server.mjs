@@ -6,11 +6,13 @@ import { BrowserBridge, check, identifier } from './core.mjs';
 import { Storage } from './storage.mjs';
 import { LocalService } from './service.mjs';
 import { ExportJobs } from './exports.mjs';
+import { MediaPreviews } from './previews.mjs';
 
 const token = readFileSync('/secrets/agent-token', 'utf8').trim();
 const session = randomBytes(32).toString('hex');
 const origin = 'http://localhost:3000';
 const storage = new Storage();
+const previews = new MediaPreviews(storage);
 const bridge = new BrowserBridge();
 const service = new LocalService(storage, bridge);
 await service.init();
@@ -90,7 +92,7 @@ const server = http.createServer(async (req, res) => {
     }
     const deletedCanvases = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/canvas-deletions$/);
     if (deletedCanvases && req.method === 'GET') return json(res, 200, await service.deletedCanvasIds(deletedCanvases[1]));
-    const match = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/(canvas|archive|archives|media\/([\w-]+)\/(file|info))$/);
+    const match = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/(canvas|archive|archives|media\/([\w-]+)\/(file|info|preview))$/);
     check(match, '接口不存在', 404);
     const [, projectId, action, assetId, mediaAction] = match; identifier(projectId);
     if (action === 'canvas') {
@@ -102,6 +104,11 @@ const server = http.createServer(async (req, res) => {
     if (assetId && req.method === 'GET') {
       const metadata = await storage.get(`projects/${projectId}/media/${assetId}/metadata.json`); check(metadata, '素材尚未归档', 404);
       if (mediaAction === 'info') return json(res, 200, metadata);
+      if (mediaAction === 'preview') {
+        const bytes = await previews.get(projectId, assetId, metadata, Number(url.searchParams.get('size') || 384));
+        res.writeHead(200, { 'Content-Type': 'image/webp', 'Content-Length': bytes.length, 'Cache-Control': 'private, max-age=3600', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'none'" });
+        res.end(bytes); return;
+      }
       const stat = await storage.client.statObject(storage.bucket, metadata.objectKey);
       let start = 0; let end = stat.size - 1; let status = 200;
       if (req.headers.range) {

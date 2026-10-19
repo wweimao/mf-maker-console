@@ -1,4 +1,11 @@
 node_modules
+**/node_modules
+.agent-tasks
+.openai/*
+!.openai/hosting.json
+**/__pycache__
+.venv
+.pytest_cache
 dist
 .git
 .next

@@ -1,7 +1,7 @@
 'use client';
 /* eslint-disable @next/next/no-img-element */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -53,7 +53,7 @@ import {
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { MakerImage, MediaConnectionContext, useMakerMedia } from '@/components/maker-media';
+import { MakerImage, LibraryVideo, MediaConnectionContext, useMakerMedia } from '@/components/maker-media';
 import { AssetLibraryActions } from '@/components/asset-library-actions';
 import { LocalAgentBridge, LocalStoragePanel, type StoredCanvas } from '@/components/local-agent';
 import { localApi, queueLocalArchive } from '@/lib/local-agent';
@@ -75,6 +75,10 @@ import { createCanvasChangeQueue } from '@/lib/canvas-change-queue';
 import { createBridgeConnection } from '@/lib/bridge-connection';
 import { buildUpscaleRequest, upscaleModels } from '@/lib/video-upscale';
 import { VideoUpscaleControls, VideoUpscaleMetadata } from '@/components/video-upscale-controls';
+import { hydrateAgentUpscale } from '@/lib/agent-upscale';
+import { probeVideoMetadata } from '@/lib/video-metadata';
+import { createCanvasHistory, createDisplayNodeProjector, historyDocument, compactHistorySnapshot, stepCanvasHistory } from '@/lib/canvas-performance';
+import { useVisibleMedia } from '@/components/visible-media';
 
 type NodeKind = 'assets' | 'prompt' | 'imageGen' | 'imageResult' | 'videoGen' | 'videoUpscale' | 'videoResult' | 'group';
 
@@ -161,7 +165,6 @@ function modelDuration(model: GenerationModel | undefined, current?: number) {
 }
 
 
-const nodeTypes = { workflow: WorkflowNodeCard, canvasGroup: CanvasGroupNode };
 
 export default function Home() {
   const panHeld = useKeyPress('Space');
@@ -237,12 +240,7 @@ export default function Home() {
   const assetDragDepthRef = useRef(0);
   const canvasDragDepthRef = useRef(0);
   const uploadLockRef = useRef(false);
-  const restoringHistoryRef = useRef(false);
-  const canvasHistoryRef = useRef<{
-    last: string;
-    past: Array<{ nodes: WorkflowNode[]; edges: Edge[] }>;
-    future: Array<{ nodes: WorkflowNode[]; edges: Edge[] }>;
-  }>({ last: JSON.stringify({ nodes: [], edges: [] }), past: [], future: [] });
+  const canvasHistoryRef = useRef(createCanvasHistory(JSON.stringify({ nodes: [], edges: [] })));
 
   const project = projectList.find((item) => item.id === projectId) ?? projectList[0] ?? demoProjects[0];
   const canvasTitle = canvasList.find((item) => item.id === canvasId)?.title || '原画布';
@@ -251,6 +249,7 @@ export default function Home() {
   const selectedNodes = nodes.filter((node) => node.selected);
   const sharedSelection = selectedNodes.length > 1 || selectedNodes.some((node) => node.data.kind === 'group');
   const hideNodeEditor = selectionDragging || sharedSelection;
+  const previewSize = flowZoom < 0.5 ? 192 : flowZoom > 1.25 ? 768 : 384;
   const visibleAssets = useMemo(() => filterLibraryAssets(assets, { query: assetSearch, type: assetType, tag: assetTag, untagged: assetUntagged }), [assets, assetSearch, assetType, assetTag, assetUntagged]);
   const availableAssetTags = useMemo(() => libraryTags(assets, assetType), [assets, assetType]);
   const closeAssetMenu = useCallback(() => setAssetMenu(null), []);
@@ -270,13 +269,11 @@ export default function Home() {
       ? { ...node, data: { ...node.data, mediaDeleted: true, error: '该素材已从公司素材库删除，请使用“替换素材”。' } } : node));
   }, [setNodes]);
   /* oxlint-disable react/react-compiler -- Keep graph nodes stable while the library's live search changes only its own filter. */
-  const displayNodes = useMemo(() => nodes.map((node) => {
-    if (node.data.kind === 'group') return node;
-    if (node.data.kind === 'assets') return { ...node, data: { ...node.data, hideNodeEditor } };
-    const input = getNodeInputs(node.id, nodes, edges, projectId);
+  const projectDisplayNodes = useMemo(() => createDisplayNodeProjector(), []);
+  const displayNodes = useMemo(() => projectDisplayNodes(nodes, edges, projectId, (node) => {
     const modelType = node.data.kind === 'videoUpscale' ? 'videoSuperResolution' : node.data.kind === 'imageGen' || node.data.kind === 'imageResult' ? 'image' : node.data.kind === 'videoGen' || node.data.kind === 'videoResult' ? 'video' : null;
-    return { ...node, data: { ...node.data, hideNodeEditor, assets: input.assets, inputTexts: input.texts, ...(modelType ? { availableModels: generationModels[modelType], modelSyncState, modelSyncError } : {}) } };
-  }), [nodes, edges, projectId, hideNodeEditor, generationModels, modelSyncState, modelSyncError]);
+    return { hideNodeEditor, previewSize, ...(modelType ? { availableModels: generationModels[modelType], modelSyncState, modelSyncError } : {}) };
+  }), [projectDisplayNodes, nodes, edges, projectId, hideNodeEditor, previewSize, generationModels, modelSyncState, modelSyncError]);
   /* oxlint-enable react/react-compiler */
   const connectionUi = connectionUiForZoom(flowZoom);
   const connectionStyle = {
@@ -326,6 +323,8 @@ export default function Home() {
       const parsed = JSON.parse(saved) as { nodes?: WorkflowNode[]; edges?: Edge[] };
       if (Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {
         const migrated = migrateUnifiedCanvas(parsed.nodes, parsed.edges, demoProjects[0].id);
+        const initial = { projectId: demoProjects[0].id, nodes: migrated.nodes, edges: migrated.edges };
+        canvasHistoryRef.current = createCanvasHistory(compactHistorySnapshot(initial), undefined, undefined, historyDocument(initial));
         setNodes(sanitizeCanvasNodes(migrated.nodes));
         setEdges(migrated.edges);
       }
@@ -345,23 +344,13 @@ export default function Home() {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       if (altDragRef.current) return;
-      const next = JSON.stringify({ nodes, edges });
+      const next = compactHistorySnapshot({ projectId, nodes, edges });
+      const key = historyDocument({ projectId, nodes, edges });
       const history = canvasHistoryRef.current;
-      if (next === history.last) return;
-      if (restoringHistoryRef.current) {
-        restoringHistoryRef.current = false;
-        history.last = next;
-        return;
-      }
-      try {
-        history.past.push(JSON.parse(history.last) as { nodes: WorkflowNode[]; edges: Edge[] });
-        if (history.past.length > 50) history.past.shift();
-      } catch { /* Ignore an invalid transient snapshot. */ }
-      history.last = next;
-      history.future = [];
+      history.record(next, key);
     }, 500);
     return () => window.clearTimeout(timer);
-  }, [edges, nodes]);
+  }, [edges, nodes, projectId]);
 
   useEffect(() => {
     const connection = createBridgeConnection({
@@ -525,7 +514,7 @@ export default function Home() {
         const remote = await localApi<{ revision: string; title: string; canvas: StoredCanvas } | null>(endpoint);
         if (!remote?.canvas || remote.canvas.projectId !== command.projectId) throw new Error('目标画布尚未保存到 MinIO，请先在网页中保存');
         if (activeCanvasRef.current === targetCanvasId || activeProjectRef.current !== command.projectId) throw new Error('画布已切换，请重新读取后重试');
-        const current: AgentCanvas = { projectId: command.projectId, canvasId: targetCanvasId, nodes: remote.canvas.nodes as WorkflowNode[], edges: remote.canvas.edges as Edge[] };
+        let current: AgentCanvas = { projectId: command.projectId, canvasId: targetCanvasId, nodes: remote.canvas.nodes as WorkflowNode[], edges: remote.canvas.edges as Edge[] };
         const localKey = canvasKey(command.projectId, targetCanvasId);
         const localRaw = window.localStorage.getItem(localKey);
         if (localRaw) {
@@ -535,6 +524,11 @@ export default function Home() {
         }
         const revision = await canvasRevision(current);
         if (command.operation === 'read') return { ...summarizeCanvas(current), canvasId: targetCanvasId, revision };
+        if (['prepare', 'claim'].includes(command.operation)) {
+          current = await hydrateAgentUpscale(current, command.nodeId || '', probeVideoMetadata);
+          if (activeCanvasRef.current === targetCanvasId || activeProjectRef.current !== command.projectId) throw new Error('画布已切换，请重新读取后重试');
+          if (window.localStorage.getItem(localKey) !== localRaw) throw new Error('目标画布的本机数据已改变，请重新读取后重试');
+        }
         if (command.operation === 'prepare') {
           const payload = canvasNodePayload(current, command.nodeId || '');
           return { payload, claimToken: JSON.stringify(payload), canvasId: targetCanvasId, revision };
@@ -559,11 +553,15 @@ export default function Home() {
     }
     if (altDragRef.current) throw new Error('正在拖动节点，请结束拖动后重试');
     const snapshot = () => ({ ...agentCanvasRef.current, nodes: agentCanvasRef.current.nodes.map((node) => liveTextDrafts.has(node.id) ? { ...node, data: { ...node.data, prompt: liveTextDrafts.get(node.id) } } : node) });
-    const current = snapshot(); const signature = canvasSignature(current);
+    let current = snapshot(); const signature = canvasSignature(current);
     const revision = await canvasRevision(current);
     if (signature !== canvasSignature(snapshot()) || command.projectId !== activeProjectRef.current) throw new Error('画布正在变化，请重新读取后重试');
     const currentCanvasId = activeCanvasRef.current;
     if (command.operation === 'read') return { ...summarizeCanvas(current), canvasId: currentCanvasId, revision };
+    if (['prepare', 'claim'].includes(command.operation)) {
+      current = await hydrateAgentUpscale(current, command.nodeId || '', probeVideoMetadata);
+      if (signature !== canvasSignature(snapshot()) || command.projectId !== activeProjectRef.current || currentCanvasId !== activeCanvasRef.current) throw new Error('画布正在变化，请重新读取后重试');
+    }
     if (command.operation === 'prepare') {
       const payload = canvasNodePayload(current, command.nodeId || '');
       return { payload, claimToken: JSON.stringify(payload), canvasId: currentCanvasId, revision };
@@ -607,6 +605,7 @@ export default function Home() {
       });
       const savedEdges = edges.filter((edge) => !transientIds.has(edge.source) && !transientIds.has(edge.target));
       canvasStore.current.set(`${projectId}/${canvasId}`, { nodes: savedNodes, edges: savedEdges });
+      while (canvasStore.current.size > 2) canvasStore.current.delete(canvasStore.current.keys().next().value!);
       window.localStorage.setItem(canvasKey(projectId, canvasId), JSON.stringify({ version: 3, projectId, nodes: savedNodes, edges: savedEdges }));
       let nextCanvas: { nodes: WorkflowNode[]; edges: Edge[] } | undefined;
       try {
@@ -643,11 +642,8 @@ export default function Home() {
       setAssetPickerOpen(false);
       setNodes(sanitizeCanvasNodes(nextCanvas.nodes));
       setEdges(nextCanvas.edges);
-      canvasHistoryRef.current = {
-        last: JSON.stringify({ nodes: sanitizeCanvasNodes(nextCanvas.nodes), edges: nextCanvas.edges }),
-        past: [],
-        future: [],
-      };
+      const initial = { projectId: nextProjectId, nodes: nextCanvas.nodes, edges: nextCanvas.edges };
+      canvasHistoryRef.current = createCanvasHistory(compactHistorySnapshot(initial), undefined, undefined, historyDocument(initial));
       setSelectedNodeId(null);
     },
     [canvasId, edges, nodes, projectId, setAssetPickerOpen, setEdges, setNodes],
@@ -849,7 +845,11 @@ export default function Home() {
   const updateNodeData = useCallback((nodeId: string, patch: Partial<WorkflowData>) => {
     const node = nodes.find((item) => item.id === nodeId);
     if (node && generationSettingKeys.some((key) => key in patch)) rememberParameters({ ...node.data, ...patch });
-    setNodes((current) => current.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, ...patch } } : node));
+    setNodes((current) => {
+      const node = current.find(item => item.id === nodeId);
+      if (!node || Object.entries(patch).every(([key, value]) => Object.is(node.data[key], value))) return current;
+      return current.map(item => item === node ? { ...node, data: { ...node.data, ...patch } } : item);
+    });
   }, [nodes, rememberParameters, setNodes]);
 
   const toggleReferenceAsset = useCallback((asset: Asset) => {
@@ -1053,7 +1053,7 @@ export default function Home() {
         setNodes((current) => current.map((node) => {
           const target = targets.find((item) => item.id === node.id && item.jobId === node.data.jobId);
           const patch = target && patches.get(node.id);
-          return patch ? { ...node, data: { ...node.data, ...patch } } : node;
+          return patch && !Object.entries(patch).every(([key, value]) => Object.is(node.data[key], value)) ? { ...node, data: { ...node.data, ...patch } } : node;
         }));
         if (terminal) void refreshProjectCost(projectId).catch(() => undefined);
       }));
@@ -1337,25 +1337,21 @@ export default function Home() {
 
   const undoCanvas = useCallback(() => {
     const history = canvasHistoryRef.current;
-    const previous = history.past.pop();
+    const previous = stepCanvasHistory(history, { projectId, nodes, edges }, 'undo');
     if (!previous) return;
-    history.future.push({ nodes, edges });
-    restoringHistoryRef.current = true;
-    setNodes(previous.nodes);
-    setEdges(previous.edges);
+    setNodes(previous.nodes as WorkflowNode[]);
+    setEdges(previous.edges as Edge[]);
     setSelectedNodeId(null);
-  }, [edges, nodes, setEdges, setNodes]);
+  }, [edges, nodes, projectId, setEdges, setNodes]);
 
   const redoCanvas = useCallback(() => {
     const history = canvasHistoryRef.current;
-    const next = history.future.pop();
+    const next = stepCanvasHistory(history, { projectId, nodes, edges }, 'redo');
     if (!next) return;
-    history.past.push({ nodes, edges });
-    restoringHistoryRef.current = true;
-    setNodes(next.nodes);
-    setEdges(next.edges);
+    setNodes(next.nodes as WorkflowNode[]);
+    setEdges(next.edges as Edge[]);
     setSelectedNodeId(null);
-  }, [edges, nodes, setEdges, setNodes]);
+  }, [edges, nodes, projectId, setEdges, setNodes]);
 
   const focusSearchResult = useCallback(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -1734,7 +1730,7 @@ export default function Home() {
                     const selected = referenceTarget ? getNodeInputs(referenceTarget, nodes, edges, projectId).assets.some((item) => item.id === asset.id) : false;
                     return (
                       <button key={asset.id} type="button" draggable onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); setNodeMenu(null); setAssetMenu({ asset, x: event.clientX, y: event.clientY }); }} onKeyDown={(event) => { if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) { event.preventDefault(); const rect = event.currentTarget.getBoundingClientRect(); setAssetMenu({ asset, x: rect.left + 12, y: rect.top + 12 }); } }} onDragStart={(event) => { setAssetMenu(null); event.dataTransfer.setData('application/x-mf-asset', JSON.stringify(asset)); event.dataTransfer.effectAllowed = 'copy'; }} onClick={() => toggleReferenceAsset(asset)} className={`overflow-hidden rounded-xl border bg-black/20 text-left transition ${selected ? 'border-primary ring-2 ring-primary/15' : 'border-white/8 hover:border-white/20'}`}>
-                        <div className="relative aspect-square bg-white/[0.025]">{asset.type === 'image' ? <MakerImage projectId={asset.projectId} assetId={asset.id} className="h-full w-full object-cover" src={asset.url} alt={asset.name || '项目素材'} loading="lazy" /> : asset.url && asset.type === 'video' ? <video className="h-full w-full object-cover" src={asset.url} muted preload="metadata" /> : <div className="grid h-full place-items-center text-muted-foreground">{asset.type === 'audio' ? <AudioWaveform className="size-5" /> : asset.type === 'video' ? <Video className="size-5" /> : <ImageIcon className="size-5" />}</div>}{selected && <span className="absolute right-2 top-2 grid size-5 place-items-center rounded-full bg-primary text-primary-foreground"><Check className="size-3" /></span>}<span className="absolute bottom-1.5 left-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[8px] text-white">{assetTypeLabel(asset.type)}</span></div>
+                        <div className="relative aspect-square bg-white/[0.025]">{asset.type === 'image' ? <MakerImage projectId={asset.projectId} assetId={asset.id} className="h-full w-full object-cover" src={asset.url} alt={asset.name || '项目素材'} loading="lazy" /> : asset.url && asset.type === 'video' ? <LibraryVideo className="h-full w-full" src={asset.url} /> : <div className="grid h-full place-items-center text-muted-foreground">{asset.type === 'audio' ? <AudioWaveform className="size-5" /> : asset.type === 'video' ? <Video className="size-5" /> : <ImageIcon className="size-5" />}</div>}{selected && <span className="absolute right-2 top-2 grid size-5 place-items-center rounded-full bg-primary text-primary-foreground"><Check className="size-3" /></span>}<span className="absolute bottom-1.5 left-1.5 rounded bg-black/60 px-1.5 py-0.5 text-[8px] text-white">{assetTypeLabel(asset.type)}</span></div>
                         <p className="truncate px-2.5 py-2 text-[10px]">{asset.name || asset.id}</p>
                         <div className="flex flex-wrap gap-1 px-2.5 pb-2" aria-label="素材标签">{asset.tags?.length ? asset.tags.map((tag) => <span key={tag} className="max-w-full truncate rounded bg-white/10 px-1.5 py-0.5 text-[9px] text-slate-200" title={tag}>{tag}</span>) : <span className="text-[9px] text-slate-400">未分类</span>}</div>
                       </button>
@@ -1865,14 +1861,15 @@ function CanvasGroupNode({ data, selected, id }: NodeProps<WorkflowNode>) {
   </div>;
 }
 
-function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
+const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
   const meta = nodeMeta(data.kind);
   const isText = data.kind === 'prompt';
   const isAsset = data.kind === 'assets';
   const isUpscale = data.kind === 'videoUpscale';
   const isVideo = isUpscale || data.kind === 'videoGen' || data.kind === 'videoResult';
   const asset = isAsset ? data.assets?.[0] : undefined;
-  const media = useMakerMedia(asset?.projectId || data.projectId, asset?.id || data.outputAssetId, asset?.url || data.outputUrl, true);
+  const { active: mediaVisible, height: mediaHeight, ref: observeMedia } = useVisibleMedia<HTMLDivElement>();
+  const media = useMakerMedia(asset?.projectId || data.projectId, asset?.id || data.outputAssetId, asset?.url || data.outputUrl, true, mediaVisible && !data.mediaDeleted, Number(data.previewSize) || 384);
   const url = media.url;
   const hasMedia = !!(asset?.id || data.outputAssetId || url);
   const mediaType = asset?.type || data.outputAssetType || (isVideo ? 'video' : 'image');
@@ -1903,7 +1900,7 @@ function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
   };
   return (
     <article className={`unified-node ${selected ? 'is-selected' : ''} ${isText ? 'is-text' : ''}`}>
-      {isUpscale && <VideoUpscaleMetadata nodeId={id} data={data} />}
+      {isUpscale && mediaVisible && <VideoUpscaleMetadata nodeId={id} data={data} />}
       <header className="unified-title">
         {meta.icon}<span>{data.title}</span><small>{dimensions || (isText ? '' : data.resolution || '')}</small>
         <details className="nodrag nopan workflow-node__menu">
@@ -1917,13 +1914,14 @@ function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
         </details>
       </header>
       {!isAsset && <Handle className="unified-handle" position={Position.Left} type="target" />}
-      <div className="unified-content">
+      <div ref={observeMedia} className="unified-content" style={!mediaVisible && !isText ? { minHeight: mediaHeight || 220 } : undefined}>
         {isText ? <StableTextEditor nodeId={id} value={data.prompt || ''} className="nodrag nopan nowheel unified-text" ariaLabel="文本节点内容" placeholder="输入文本，连接到图片或视频节点作为描述…" /> :
+          !mediaVisible ? <div className="unified-media-fallback"><span>移入视野后加载预览</span></div> :
           data.mediaDeleted ? <div className="unified-media-fallback"><Trash2 /><span>素材已删除</span><button type="button" className="nodrag nopan" disabled={jobBusy} onClick={() => window.dispatchEvent(new CustomEvent('mf-canvas-replace-media', { detail: { nodeId: id } }))}>替换素材</button></div> :
           hasMedia && (media.loading || media.error) ? <div className="unified-media-fallback"><ImageIcon /><span>{media.loading ? '正在刷新素材地址…' : '素材加载失败'}</span>{media.error && <><small>{media.error}</small><button type="button" className="nodrag nopan" onClick={media.retry}>重新加载</button></>}</div> :
-          url ? mediaType === 'video' ? <video key={media.version} className="nodrag nopan" src={url} controls muted preload="metadata" onError={media.onError} onLoadedMetadata={(event) => setDimensions(`${event.currentTarget.videoWidth} × ${event.currentTarget.videoHeight}`)} /> :
-          mediaType === 'audio' ? <div className="unified-audio"><AudioWaveform /><audio key={media.version} className="nodrag nopan" src={url} controls onError={media.onError}><track kind="captions" /></audio></div> :
-          <img key={media.version} src={url} alt={data.title} onError={media.onError} onLoad={(event) => setDimensions(`${event.currentTarget.naturalWidth} × ${event.currentTarget.naturalHeight}`)} /> :
+          url ? mediaType === 'video' ? Number(data.previewSize) === 192 && !selected ? <div className="unified-media-fallback"><Video /><span>视频 · 点击节点或放大画布预览</span></div> : <video key={media.version} className="nodrag nopan" src={url} controls muted preload="metadata" onError={media.onError} onLoadedMetadata={(event) => setDimensions(`${event.currentTarget.videoWidth} × ${event.currentTarget.videoHeight}`)} /> :
+          mediaType === 'audio' ? <div className="unified-audio"><AudioWaveform /><audio key={media.version} className="nodrag nopan" src={url} controls preload="none" onError={media.onError}><track kind="captions" /></audio></div> :
+          <img key={media.version} src={media.previewUrl || url} alt={data.title} decoding="async" loading="lazy" onError={media.onPreviewError} onLoad={(event) => { if (!media.previewUrl) setDimensions(`${event.currentTarget.naturalWidth} × ${event.currentTarget.naturalHeight}`); }} /> :
           hasMedia ? <div className="unified-media-fallback"><ImageIcon /><span>等待读取素材</span><button type="button" className="nodrag nopan" onClick={media.retry}>重新加载</button></div> :
           <div className={`unified-empty ${isVideo ? 'is-video' : ''}`}>
             {data.status === 'running' ? <span className="unified-generating">生成中 {typeof data.progress === 'number' ? `${data.progress}%` : '…'}</span> : <>{isVideo ? <Video /> : isAsset ? <Images /> : <ImageIcon />}<span>{isAsset ? '从素材库添加素材' : selected ? '在下方输入描述开始创作' : '点击开始创作'}</span></>}
@@ -1935,7 +1933,7 @@ function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
       </div>
       <Handle className="unified-handle" position={Position.Right} type="source" />
       <button type="button" title="添加下游节点" aria-label="添加下游节点" className="nodrag nopan unified-add" onClick={(event) => window.dispatchEvent(new CustomEvent('mf-canvas-add-after', { detail: { nodeId: id, x: event.clientX + 16, y: event.clientY - 90 } }))}><Plus /></button>
-      <NodeToolbar isVisible={selected && !data.hideNodeEditor} position={Position.Bottom} offset={14} align="center">
+      {selected && !data.hideNodeEditor && <NodeToolbar isVisible position={Position.Bottom} offset={14} align="center">
         <div className={`nodrag nopan nowheel unified-composer ${expanded ? 'is-expanded' : ''}`}>
           <div className="composer-tools">
             <button type="button" onClick={() => window.dispatchEvent(new CustomEvent('mf-canvas-pick-reference', { detail: { nodeId: id } }))}><Link2 />从画布选择</button>
@@ -1963,10 +1961,12 @@ function WorkflowNodeCard({ data, selected, id }: NodeProps<WorkflowNode>) {
             </>}
           </>}
         </div>
-      </NodeToolbar>
+      </NodeToolbar>}
     </article>
   );
-}
+});
+
+const nodeTypes = { workflow: WorkflowNodeCard, canvasGroup: CanvasGroupNode };
 
 
 function StableTextEditor({ nodeId, value, className, ariaLabel, placeholder }: { nodeId: string; value: string; className: string; ariaLabel: string; placeholder: string }) {

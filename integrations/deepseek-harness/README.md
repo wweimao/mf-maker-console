@@ -4,6 +4,10 @@
 
 另有两项按「AI短视频」原画布真实节点归纳的提示词 Skill：`ai-short-video-image-prompt`（生图/改图/角色立绘）和 `ai-short-video-video-prompt`（短镜头/图生视频/长分镜）。它们只负责形成符合该项目习惯的提示词；直接入画布时仍遵循 `mf-canvas-create` 的项目、画布、参考与计费确认规则。
 
+整期制作、旁白与小剧场分流、简体对白、正反打/道具连续性、成片验收及局部返修已整理进三项Skill。人用版见[AI短视频制作流程与规范](../../AI短视频-制作流程与规范.md)，Agent详规从各Skill的references入口按任务读取。模型返回成功与画面/声音质量通过分开报告。
+
+详细教学新增[节点排布与连线作业本](skills/mf-canvas-create/references/node-workbook.md)、[图片提示词完整案例](skills/ai-short-video-image-prompt/references/prompt-examples.md)、[视频提示词完整案例](skills/ai-short-video-video-prompt/references/prompt-examples.md)。整期制作的Skill会要求读取这些文件：五列两排、贴近上一期、超清集中、直接入边、真实@编号、逐步工具调用都有示例。152仅是已完成案例，不授权再次执行或沿用其坐标、素材ID和费用。
+
 已针对本机 Harness `0.1.5-rc.2` 的 web profile 配置；官方开发预览版升级后请重新检查兼容性。
 
 ## 本机安装位置
@@ -33,7 +37,7 @@ web profile 已有 skill-filesystem 和 MCP 客户端依赖，无需重复安装
 
 > 将刚才成功的图片节点作为首帧，连接到一个新视频节点，使用【模型名】生成一个 5 秒视频。
 
-人物参考图：Agent 用当前项目的 `assets` 工具按 `type=image` 和人物的完整 `tag` 精确分页筛选，再锁定返回项的 `id`，创建素材节点并连到生成节点。同标签有多张时先请用户在素材库选定，不会随意使用第一张；连接后以 `canvas_read.references` 核对 `@图片N` 编号。
+人物参考图：Agent 用当前项目的 `assets` 工具按 `type=image` 和人物的完整 `tag` 精确分页筛选，再锁定返回项的 `id`，创建素材节点并直接连到生成节点。同标签有多张时比较朝向、道具和背景干扰；能看图且有明确适配者时选定并说明理由，否则请用户在素材库指定，不会随意使用第一张。连接后以 `canvas_read.references` 核对 `@图片N` 编号。
 
 只写提示词、不生成时可说：
 
@@ -41,7 +45,7 @@ web profile 已有 skill-filesystem 和 MCP 客户端依赖，无需重复安装
 
 > 用 ai-short-video-video-prompt，把这张图写成 5 秒图生视频提示词，先只给文本。
 
-工具前缀为 `mcp__mf_canvas__`，共 18 个工具。先用 projects 实时核对中文项目名，再用 canvases 核对画布名；历史名称对应表在 Skill 的 references/projects.md。创建节点不计费，canvas_generate 会按公司项目计费。图片生成后留在原节点，不额外创建结果节点。音频可以作为参考，不提供音频生成接口。
+工具前缀为 `mcp__mf_canvas__`，共 18 个工具。先用 projects 实时核对中文项目名，再用 canvases 核对画布名；历史名称对应表在 Skill 的 references/projects.md。创建节点不计费，canvas_generate 会按公司项目计费。图片生成后留在原节点，不额外创建结果节点。视频超清使用 videoUpscale 节点，操作说明见 Skill 的 references/video-upscale.md；jobs 支持 video_super_resolution。音频可以作为参考，不提供音频生成接口。
 
 ## 验证
 

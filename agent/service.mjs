@@ -217,7 +217,7 @@ export class LocalService {
     });
   }
   async jobs(projectId, type, cursor = '') {
-    identifier(projectId); check(['image', 'video'].includes(type), '任务类型错误');
+    identifier(projectId); check(['image', 'video', 'video_super_resolution'].includes(type), '任务类型错误');
     const params = new URLSearchParams({ type }); if (cursor) params.set('cursor', cursor);
     const result = await this.read(`/projects/${projectId}/generation-jobs?${params}`);
     const items = Array.isArray(result) ? result : result?.items;

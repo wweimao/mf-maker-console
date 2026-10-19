@@ -5,12 +5,21 @@ type GraphEdge = { id: string; source: string; target: string };
 
 /** Only direct incoming edges supply inputs. A generated output is its own source. */
 export function getNodeInputs<N extends GraphNode, E extends GraphEdge>(id: string, nodes: N[], edges: E[], projectId: string) {
-  const incoming = edges.filter((edge) => edge.target === id);
+  return createNodeInputReader(nodes, edges, projectId)(id);
+}
+
+/** One index per projection, not a full graph scan for every card. Edge order is preserved. */
+export function createNodeInputReader<N extends GraphNode, E extends GraphEdge>(nodes: N[], edges: E[], projectId: string) {
+  const byId = new Map(nodes.map(node => [node.id, node]));
+  const byTarget = new Map<string, E[]>();
+  for (const edge of edges) { const list = byTarget.get(edge.target); if (list) list.push(edge); else byTarget.set(edge.target, [edge]); }
+  return (id: string) => {
+  const incoming = byTarget.get(id) || [];
   const assets: Asset[] = [];
   const texts: Array<{ id: string; title: string; text: string }> = [];
   const seen = new Set<string>();
   for (const edge of incoming) {
-    const source = nodes.find((node) => node.id === edge.source);
+    const source = byId.get(edge.source);
     if (!source || source.data.mediaDeleted || (source.data.projectId && source.data.projectId !== projectId)) continue;
     if (source.data.kind === 'prompt' && source.data.prompt?.trim()) {
       texts.push({ id: source.id, title: source.data.title, text: source.data.prompt });
@@ -26,6 +35,7 @@ export function getNodeInputs<N extends GraphNode, E extends GraphEdge>(id: stri
     }
   }
   return { assets, texts };
+  };
 }
 
 /** Cached images on a prompt node are suggestions, not an image-source edge. */

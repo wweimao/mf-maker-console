@@ -29,6 +29,8 @@ try {
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const listed = await request('tools/list', {}); assert.equal(listed.tools.length, 18);
   assert(listed.tools.some((tool) => tool.name === 'canvas_generate'));
+  assert(listed.tools.find((tool) => tool.name === 'canvas_create_node').inputSchema.properties.kind.enum.includes('videoUpscale'));
+  assert(listed.tools.find((tool) => tool.name === 'jobs').inputSchema.properties.type.enum.includes('video_super_resolution'));
   const result = await request('tools/call', { name: 'status', arguments: {} }); assert(!result.isError);
   console.log('PASS: host MCP launcher, initialize, tools/list (18), tools/call status.');
 } finally { child.stdin.end(); }

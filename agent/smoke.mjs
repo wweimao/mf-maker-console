@@ -6,6 +6,7 @@ import { createServer } from 'node:http';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Storage } from './storage.mjs';
+import sharp from 'sharp';
 
 const storage = new Storage();
 const projectId = `smoke-${randomUUID()}`;
@@ -25,12 +26,16 @@ try {
   assert.equal(repeated.revision, saved.revision);
   assert.equal((await api(`/projects/${projectId}/canvas`, { method: 'PUT', body: JSON.stringify({ canvas, title: 'different' }) })).status, 409);
   assert.equal((await api(`/projects/${projectId}/canvas`, { method: 'PUT', body: JSON.stringify({ canvas, baseRevision: saved.revision }) })).status, 200);
-  const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const bytes = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#408080' } }).png().toBuffer();
   const objectKey = `${prefix}media/testimage/original`;
   await storage.client.putObject(storage.bucket, objectKey, bytes, bytes.length, { 'Content-Type': 'image/png' });
   await storage.put(`${prefix}media/testimage/metadata.json`, { projectId, id: 'testimage', objectKey, mimeType: 'image/png' });
   const image = await api(`/projects/${projectId}/media/testimage/file`);
   assert.equal(image.status, 200); assert.deepEqual(Buffer.from(await image.arrayBuffer()), bytes);
+  const previewResponse = await api(`/projects/${projectId}/media/testimage/preview?size=192`);
+  assert.equal(previewResponse.status, 200); assert.equal(previewResponse.headers.get('content-type'), 'image/webp');
+  assert((await previewResponse.arrayBuffer()).byteLength > 0);
+  assert.equal((await api(`/projects/${projectId}/media/testimage/preview?size=4096`)).status, 400);
   const range = await api(`/projects/${projectId}/media/testimage/file`, { headers: { Range: 'bytes=2-9' } });
   assert.equal(range.status, 206); assert.deepEqual(Buffer.from(await range.arrayBuffer()), bytes.subarray(2, 10));
   const prepared = await (await api(`/projects/${projectId}/exports`, { method: 'POST', body: JSON.stringify({ assets: [{ id: 'testimage', name: '测试图片' }] }) })).json();
@@ -66,6 +71,8 @@ try {
     assert.equal(tools.tools.length, 18);
     assert(tools.tools.some((tool) => tool.name === 'canvas_generate'));
     assert(tools.tools.some((tool) => tool.name === 'generate_video'));
+    assert(tools.tools.find((tool) => tool.name === 'canvas_create_node').inputSchema.properties.kind.enum.includes('videoUpscale'));
+    assert(tools.tools.find((tool) => tool.name === 'jobs').inputSchema.properties.type.enum.includes('video_super_resolution'));
     const status = await client.callTool({ name: 'status', arguments: {} });
     assert.equal(status.isError, undefined); assert.match(status.content[0].text, /ready/);
   } finally { await client.close(); }

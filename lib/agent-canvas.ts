@@ -1,7 +1,8 @@
-import { compilePrompt, getNodeInputs, referenceMentions } from './canvas-graph.ts';
+import { compilePrompt, getNodeInputs, createNodeInputReader, referenceMentions } from './canvas-graph.ts';
 import { jobPatch } from './canvas-jobs.ts';
 import type { Asset, GenerationJob } from './mf-maker-api';
 import { serializeCanvas } from '../agent/canvas-document.mjs';
+import { buildUpscaleRequest, upscaleModels } from './video-upscale.ts';
 
 export type AgentNode = { id: string; type?: string; position: { x: number; y: number }; parentId?: string; selected?: boolean; data: { kind: string; title: string; projectId?: string; prompt?: string; assets?: Asset[]; outputAssetId?: string; outputUrl?: string; [key: string]: unknown } };
 export type AgentEdge = { id: string; source: string; target: string };
@@ -9,6 +10,7 @@ export type AgentCanvas = { projectId: string; canvasId?: string; nodes: AgentNo
 export type CanvasCommand = { projectId: string; canvasId?: string; operation: string; requestId?: string; expectedRevision?: string; nodeId?: string; kind?: string; title?: string; prompt?: string; parameters?: Record<string, unknown>; position?: { x: number; y: number }; asset?: Asset; source?: string; target?: string; disconnect?: boolean; claimToken?: string; payload?: Record<string, unknown>; job?: GenerationJob; state?: string; error?: string };
 function requireValue(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
 const fields = ['model', 'resolution', 'ratio', 'quality', 'videoMode', 'duration', 'generateAudio'];
+const upscaleFields = ['model', 'resolution', 'ratio', 'outputResolution', 'outputFps', 'outputBitrate', 'upscaleZoom', 'cropX', 'cropY', 'enhanceStyle', 'scene', 'bitDepth'];
 const busy = (node: AgentNode) => node.data.status === 'running' || node.data.agentPending === true;
 export function canvasSignature(canvas: AgentCanvas) {
   return JSON.stringify({ canvasId: canvas.canvasId || 'default', document: JSON.parse(serializeCanvas(canvas)) });
@@ -19,6 +21,7 @@ export async function canvasRevision(canvas: AgentCanvas) {
 }
 export function canvasNodePayload(canvas: AgentCanvas, nodeId: string) {
   const node = canvas.nodes.find((n) => n.id === nodeId);
+  if (node?.data.kind === 'videoUpscale') return buildUpscaleRequest(canvas, nodeId);
   requireValue(node && ['imageGen', 'videoGen'].includes(node.data.kind), '节点不是图片或视频生成节点');
   const type = node.data.kind === 'imageGen' ? 'image' : 'video';
   const input = getNodeInputs(nodeId, canvas.nodes, canvas.edges, canvas.projectId);
@@ -40,7 +43,8 @@ export function canvasNodePayload(canvas: AgentCanvas, nodeId: string) {
   return JSON.parse(JSON.stringify({ type, model: node.data.model, prompt, parameters })) as { type: 'image' | 'video'; model: string; prompt: string; parameters: Record<string, unknown> };
 }
 export function summarizeCanvas(canvas: AgentCanvas) {
-  return { projectId: canvas.projectId, nodes: canvas.nodes.map((node) => ({ ...node, data: { ...node.data, outputUrl: undefined, assets: node.data.assets?.map(({ url: _url, ...asset }) => asset) }, references: referenceMentions(getNodeInputs(node.id, canvas.nodes, canvas.edges, canvas.projectId).assets).map(({ asset, alias }) => ({ alias, assetId: asset.id, type: asset.type })) })), edges: canvas.edges };
+  const readInputs = createNodeInputReader(canvas.nodes, canvas.edges, canvas.projectId);
+  return { projectId: canvas.projectId, nodes: canvas.nodes.map((node) => ({ ...node, data: { ...node.data, outputUrl: undefined, assets: node.data.assets?.map(({ url: _url, ...asset }) => asset) }, references: referenceMentions(readInputs(node.id).assets).map(({ asset, alias }) => ({ alias, assetId: asset.id, type: asset.type })) })), edges: canvas.edges };
 }
 
 /** Pure operations preserve existing node identities, positions, groups and unrelated connections. */
@@ -52,9 +56,10 @@ export function editAgentCanvas(canvas: AgentCanvas, cmd: CanvasCommand): AgentC
   if (position) requireValue(Number.isFinite(position.x) && Number.isFinite(position.y) && Math.abs(position.x) <= 1000000 && Math.abs(position.y) <= 1000000, '节点坐标无效');
   if (cmd.operation === 'create') {
     requireValue(cmd.nodeId && /^[\w-]{1,120}$/.test(cmd.nodeId) && !node, '节点编号无效或已经存在，请读取画布');
-    requireValue(['prompt', 'imageGen', 'videoGen', 'assets'].includes(cmd.kind || ''), '不支持的节点类型');
+    requireValue(['prompt', 'imageGen', 'videoGen', 'videoUpscale', 'assets'].includes(cmd.kind || ''), '不支持的节点类型');
     if (cmd.kind === 'assets') requireValue(cmd.asset && cmd.asset.projectId === canvas.projectId && ['image', 'video', 'audio'].includes(cmd.asset.type), '素材必须属于当前项目');
-    const data: AgentNode['data'] = { kind: cmd.kind!, title: cmd.title || (cmd.kind === 'videoGen' ? 'Agent 视频' : cmd.kind === 'imageGen' ? 'Agent 图片' : cmd.kind === 'prompt' ? 'Agent 文本' : cmd.asset!.name), projectId: canvas.projectId, subtitle: 'Agent 创建', status: 'ready', prompt: cmd.prompt || '', batchCount: 1 };
+    const data: AgentNode['data'] = { kind: cmd.kind!, title: cmd.title || (cmd.kind === 'videoUpscale' ? 'Agent 视频超分' : cmd.kind === 'videoGen' ? 'Agent 视频' : cmd.kind === 'imageGen' ? 'Agent 图片' : cmd.kind === 'prompt' ? 'Agent 文本' : cmd.asset!.name), projectId: canvas.projectId, subtitle: 'Agent 创建', status: 'ready', prompt: cmd.prompt || '', batchCount: 1 };
+    if (cmd.kind === 'videoUpscale') Object.assign(data, { model: upscaleModels[0], resolution: '480p', ratio: 'source', outputResolution: '720p', outputFps: 30, outputBitrate: 'medium', upscaleZoom: 0, cropX: 50, cropY: 50 });
     next.nodes.push({ id: cmd.nodeId, type: 'workflow', position: position || { x: next.nodes.reduce((max, n) => Math.max(max, n.position.x + 400), 0), y: 120 }, data });
     if (cmd.asset) { data.assets = [cmd.asset]; data.outputAssetType = cmd.asset.type; }
     applyParameters(data, cmd.parameters);
@@ -66,7 +71,7 @@ export function editAgentCanvas(canvas: AgentCanvas, cmd: CanvasCommand): AgentC
     applyParameters(node.data, cmd.parameters);
   } else if (cmd.operation === 'connect') {
     const source = next.nodes.find((n) => n.id === cmd.source); const target = next.nodes.find((n) => n.id === cmd.target);
-    requireValue(source && target && source.id !== target.id && ['imageGen', 'videoGen'].includes(target.data.kind) && source.data.kind !== 'group', '连线来源或目标无效');
+    requireValue(source && target && source.id !== target.id && ['imageGen', 'videoGen', 'videoUpscale'].includes(target.data.kind) && source.data.kind !== 'group', '连线来源或目标无效');
     requireValue(!busy(target), '目标节点仍在执行，不能修改参考');
     if (cmd.disconnect) next.edges = next.edges.filter((e) => e.source !== source.id || e.target !== target.id);
     else if (!next.edges.some((e) => e.source === source.id && e.target === target.id)) {
@@ -82,7 +87,7 @@ export function editAgentCanvas(canvas: AgentCanvas, cmd: CanvasCommand): AgentC
   } else if (cmd.operation === 'result') {
     requireValue(node && node.data.agentRequestId === cmd.requestId, '节点已更换任务，旧结果不覆盖');
     if (cmd.job) {
-      requireValue(cmd.job.projectId === canvas.projectId && cmd.job.type === (node.data.kind === 'videoGen' ? 'video' : 'image'), '任务项目或类型不匹配');
+      requireValue(cmd.job.projectId === canvas.projectId && cmd.job.type === (node.data.kind === 'videoUpscale' ? 'video_super_resolution' : node.data.kind === 'videoGen' ? 'video' : 'image'), '任务项目或类型不匹配');
       Object.assign(node.data, jobPatch(cmd.job), { agentPending: false });
     } else Object.assign(node.data, { agentPending: cmd.state === 'unknown', status: cmd.state === 'unknown' ? 'waiting' : 'failed', subtitle: cmd.state === 'unknown' ? '提交结果待核对，勿重复生成' : 'Agent 提交失败', error: cmd.error });
   } else throw new Error('不支持的画布操作');
@@ -90,10 +95,12 @@ export function editAgentCanvas(canvas: AgentCanvas, cmd: CanvasCommand): AgentC
 }
 function applyParameters(data: AgentNode['data'], parameters?: Record<string, unknown>, fromPayload = false) {
   if (!parameters) return;
+  const allowed = data.kind === 'videoUpscale' ? upscaleFields : fields;
   for (const [key, value] of Object.entries(parameters)) {
-    if (fromPayload && !fields.includes(key)) continue;
-    requireValue(fields.includes(key), `不支持的节点参数：${key}`);
+    if (fromPayload && !allowed.includes(key)) continue;
+    requireValue(allowed.includes(key), `不支持的节点参数：${key}`);
     requireValue(value === undefined || ['string', 'number', 'boolean'].includes(typeof value), '节点参数必须是简单值');
+    requireValue(typeof value !== 'number' || Number.isFinite(value), '节点数值参数必须有限');
     if (value !== undefined) data[key] = value;
   }
 }
