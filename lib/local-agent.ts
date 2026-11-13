@@ -12,8 +12,8 @@ export async function localApi<T>(path: string, init?: RequestInit): Promise<T> 
     response = await request();
   }
   if (!response.ok) {
-    const detail = await response.json().catch(() => null) as { error?: string } | null;
-    throw Object.assign(new Error(detail?.error || '本地存储服务不可用；请确认 Docker 已启动，必要时刷新页面'), { status: response.status });
+    const detail = await response.json().catch(() => null) as { error?: string; conflicts?: unknown[] } | null;
+    throw Object.assign(new Error(detail?.error || '本地存储服务不可用；请确认 Docker 已启动，必要时刷新页面'), { status: response.status, conflicts: detail?.conflicts });
   }
   return response.json() as Promise<T>;
 }

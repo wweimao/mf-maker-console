@@ -4,30 +4,40 @@ import { Database, X } from 'lucide-react';
 import { requestMakerBridge } from '@/lib/mf-maker-canvas-bridge';
 import { localApi } from '@/lib/local-agent';
 import type { CanvasCommand } from '@/lib/agent-canvas';
-import { serializeCanvas, canvasSyncDecision, describeCanvasDifference } from '@/agent/canvas-document.mjs';
-import { readCanvasForReconcile } from '@/lib/canvas-reconcile';
+import { createCanvasCommandQueue } from '@/lib/canvas-reconcile';
+import { backupDraft, putDraft, readDraft, registerCanvasSession, type RemoteDocument, type DraftCanvas } from '@/lib/canvas-drafts';
+import { CanvasSyncSession } from '@/lib/canvas-sync-session';
+import { probeVideoMetadata } from '@/lib/video-metadata';
 
-export function LocalAgentBridge({ connected, projectId, onCanvasCommand }: { connected: boolean; projectId: string; onCanvasCommand: (command: CanvasCommand) => Promise<unknown> }) {
+export function LocalAgentBridge({ connected, projectId, canvasId, onCanvasCommand }: { connected: boolean; projectId: string; canvasId: string; onCanvasCommand: (command: CanvasCommand) => Promise<unknown> }) {
   const handler = useRef(onCanvasCommand);
   useEffect(() => { handler.current = onCanvasCommand; }, [onCanvasCommand]);
-  const sequence = useRef<Promise<unknown>>(Promise.resolve());
+  const enqueue = useRef(createCanvasCommandQueue());
   useEffect(() => {
     if (!connected) return;
     const clientId = crypto.randomUUID();
     let stopped = false; let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
-        const result = await localApi<{ commands: { id: string; path: string; init?: { method?: string; body?: string } }[] }>('/bridge/poll', { method: 'POST', body: JSON.stringify({ clientId, projectId }) });
+        const result = await localApi<{ commands: { id: string; path: string; init?: { method?: string; body?: string } }[] }>('/bridge/poll', { method: 'POST', body: JSON.stringify({ clientId, projectId, canvasId, backgroundCanvases: false, uploads: true, metadata: true }) });
         if (stopped) return;
         void Promise.all(result.commands.map(async (command) => {
           let response: { ok: boolean; data?: unknown; error?: string; uncertain?: boolean };
           try {
-            if (command.path === `/local-canvas/${projectId}`) {
+            if (/^\/local-canvas\/[\w-]+$/.test(command.path)) {
               const action = JSON.parse(command.init?.body || '{}') as CanvasCommand;
-              if (action.projectId !== projectId) throw new Error('画布项目不一致');
-              const pending = sequence.current.catch(() => {}).then(() => handler.current(action));
-              sequence.current = pending;
+              if (command.path !== `/local-canvas/${action.projectId}` || !action.canvasId) throw new Error('画布项目或目标画布不一致');
+              const pending = enqueue.current(action.projectId, action.canvasId, () => handler.current(action));
               response = { ok: true, data: await pending };
+            } else if (/^\/local-metadata\/[\w-]+$/.test(command.path)) {
+              const payload = JSON.parse(command.init?.body || '{}');
+              if (command.path !== `/local-metadata/${payload.projectId}` || !/^[\w-]+$/.test(payload.assetId)) throw new Error('视频元数据项目不一致');
+              response = { ok: true, data: await probeVideoMetadata(payload.projectId, payload.assetId) };
+            } else if (/^\/local-upload\/[\w-]+$/.test(command.path)) {
+              const payload = JSON.parse(command.init?.body || '{}');
+              if (command.path !== `/local-upload/${payload.projectId}`) throw new Error('上传项目不一致');
+              const data = await requestMakerBridge({ action: 'upload', payload }, 110000);
+              response = { ok: true, data };
             } else {
             const method = command.init?.method || 'GET';
             if (!/^\/(projects(?:\/[\w-]+(?:\/assets(?:\/[\w-]+(?:\/url)?)?|\/assets\/browse|\/generation-jobs|\/resources)?)?|generation\/models)(\?[^#]*)?$/.test(command.path)
@@ -47,117 +57,93 @@ export function LocalAgentBridge({ connected, projectId, onCanvasCommand }: { co
     }
     void poll();
     return () => { stopped = true; clearTimeout(timer); };
-  }, [connected, projectId]);
+  }, [connected, projectId, canvasId]);
   return null;
 }
 
 export type StoredCanvas = { version: number; projectId: string; nodes: unknown[]; edges: unknown[] };
-type RemoteCanvas = { revision: string; savedAt: string; title?: string; canvas: StoredCanvas };
-const serialize = (canvas: StoredCanvas) => serializeCanvas(canvas);
 
-export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestore }: { projectId: string; canvasId: string; title: string; canvas: StoredCanvas; onRestore: (canvas: StoredCanvas) => void }) {
-  const latest = useRef('');
-  const source = useRef(canvas);
-  const serializedSource = useRef<StoredCanvas | undefined>(undefined);
-  const refreshLatest = () => {
-    const prior = serializedSource.current;
-    if (!prior || prior.nodes !== source.current.nodes || prior.edges !== source.current.edges || prior.projectId !== source.current.projectId) {
-      latest.current = serialize(source.current); serializedSource.current = source.current;
-    }
-  };
-  const latestTitle = useRef(title);
-  const restoreHandler = useRef(onRestore);
+export function LocalStoragePanel({ projectId, canvasId, title, canvas, onRestore, onTitle, onRead }: { projectId: string; canvasId: string; title: string; canvas: StoredCanvas; onRestore: (canvas: StoredCanvas, discardDrafts?: boolean) => void; onTitle: (title: string) => void; onRead: () => StoredCanvas }) {
+  const handlers = useRef({ onRestore, onTitle, onRead, title, canvas });
+  useLayoutEffect(() => { handlers.current = { onRestore, onTitle, onRead, title, canvas }; }, [onRestore, onTitle, onRead, title, canvas]);
+  const sessionRef = useRef<CanvasSyncSession | undefined>(undefined);
   const [open, setOpen] = useState(false);
-  const [label, setLabel] = useState('连接存储…');
+  const [label, setLabel] = useState('连接画布服务…');
   const [notice, setNotice] = useState('');
-  const [remote, setRemote] = useState<RemoteCanvas | null>(null);
   const [conflict, setConflict] = useState(false);
-  const [differences, setDifferences] = useState<string[]>([]);
   const [archiveStatus, setArchiveStatus] = useState('');
-  const control = useRef({ ready: false, revision: null as string | null, saved: '', savedTitle: '', conflict: false, busy: false });
-  useLayoutEffect(() => { source.current = canvas; latestTitle.current = title; restoreHandler.current = onRestore; }, [canvas, title, onRestore]);
+  const [savedAt, setSavedAt] = useState('');
   useEffect(() => {
-    let stopped = false; let timer: ReturnType<typeof setTimeout>;
-    const metaKey = `mf-minio-sync/v2/${projectId}/${canvasId}`;
-    const state = { ready: false, revision: null as string | null, saved: '', savedTitle: '', conflict: false, busy: false };
-    control.current = state;
-    const baseKey = `mf-minio-baseline/v3/${projectId}/${canvasId}`;
-    const endpoint = canvasId === 'default' ? `/projects/${projectId}/canvas` : `/projects/${projectId}/canvases/${canvasId}`;
+    let stopped = false; let timer: ReturnType<typeof setTimeout>; let count = 0;
+    const session = new CanvasSyncSession({
+      projectId, canvasId, title: () => handlers.current.title,
+      read: () => handlers.current.onRead() as DraftCanvas,
+      apply: next => handlers.current.onRestore({ ...next, version: 3 }),
+      onTitle: value => handlers.current.onTitle(value),
+      api: localApi,
+      load: () => readDraft(projectId, canvasId),
+      persist: record => putDraft(projectId, canvasId, record),
+      editingNodeId: () => document.activeElement instanceof HTMLTextAreaElement ? document.activeElement.dataset.nodeId : undefined,
+    });
+    sessionRef.current = session;
+    const unregister = registerCanvasSession(projectId, canvasId, { flush: () => session.flushAll() });
     async function tick() {
-      if (state.busy) return;
-      state.busy = true;
       try {
-        refreshLatest();
-        if (!state.ready && !state.conflict) {
-          const initial = await readCanvasForReconcile(() => localApi<RemoteCanvas | null>(endpoint), () => { refreshLatest(); return latest.current; }, () => stopped);
-          if (!initial) return;
-          const stored = initial.remote;
-          const localCanvas = JSON.parse(initial.localSnapshot);
-          setRemote(stored);
-          state.revision = stored?.revision ?? null;
-          state.savedTitle = stored?.title || '';
-          const decision = canvasSyncDecision(localCanvas, stored?.canvas, stored?.revision, window.localStorage.getItem(metaKey), window.localStorage.getItem(baseKey));
-          if (stored && decision === 'conflict') {
-            state.conflict = true; setConflict(true); setLabel('画布版本待选择');
-            setDifferences(describeCanvasDifference(localCanvas, stored.canvas));
-            setNotice('发现实际画布内容差异，请查看下方节点明细后选择版本。');
-          } else {
-            state.ready = true; state.saved = stored ? serialize(stored.canvas) : '';
-            setConflict(false); setDifferences([]);
-            if (stored && decision === 'restore') {
-              window.localStorage.setItem(`mf-canvas-before-restore/${projectId}/${canvasId}/${Date.now()}`, latest.current);
-              latest.current = state.saved; restoreHandler.current(stored.canvas);
-            }
-            if (stored && ['equal', 'restore'].includes(decision)) {
-              window.localStorage.setItem(metaKey, stored.revision);
-              window.localStorage.setItem(baseKey, state.saved);
-            }
-          }
+        await session.flush();
+        if (stopped) return;
+        setLabel(session.deferred ? '编辑中，更新待显示' : '画布已保存'); setNotice(session.deferred ? '该文本收到其他修改，结束输入后再核对更新；当前草稿已保留。' : '编辑已提交到本机画布服务；MinIO 在后台保存快照和媒体副本。');
+        setConflict(false); setSavedAt(session.base?.savedAt || '');
+        if (count++ % 8 === 0) {
+          const status = await localApi<{ browserConnected: boolean; pendingArchives: number; archiveErrors: number; pendingSnapshots: number; snapshotError?: string }>('/status');
+          if (!stopped) setArchiveStatus(`MinIO 待备份画布 ${status.pendingSnapshots} 张 · 待归档素材 ${status.pendingArchives} 项${status.archiveErrors ? `，其中 ${status.archiveErrors} 项未成功` : ''}${status.snapshotError ? ` · 备份异常：${status.snapshotError}` : ''} · ${status.browserConnected ? '公司接口已连接' : '公司接口等待 Chrome'}`);
         }
-        if (state.ready && !state.conflict && (state.saved !== latest.current || state.savedTitle !== latestTitle.current)) {
-          const saving = latest.current;
-          const savingTitle = latestTitle.current;
-          setLabel('正在保存…');
-          const stored = await localApi<RemoteCanvas>(endpoint, { method: 'PUT', body: JSON.stringify({ baseRevision: state.revision, title: savingTitle, canvas: JSON.parse(saving) }) });
-          state.revision = stored.revision; state.saved = saving; state.savedTitle = savingTitle;
-          window.localStorage.setItem(metaKey, stored.revision);
-          window.localStorage.setItem(baseKey, saving);
-          if (stopped) return;
-          setRemote(stored); setLabel('MinIO 已保存'); setNotice('画布保留版本历史；媒体在后台排队归档。');
-        } else if (state.ready && !state.conflict) { setLabel('MinIO 已保存'); setNotice('画布内容已同步，媒体归档状态单独显示。'); }
-        const status = await localApi<{ browserConnected: boolean; pendingArchives: number; archiveErrors: number; archiveErrorMessages?: string[] }>('/status');
-        if (!stopped) setArchiveStatus(`${status.browserConnected ? 'Agent 已连接' : 'Agent 等待 Chrome'} · 待归档 ${status.pendingArchives} 项${status.archiveErrors ? `，其中 ${status.archiveErrors} 项未成功。${status.archiveErrorMessages?.join('；') || ''}` : ''}`);
       } catch (error) {
         if (stopped) return;
-        if ((error as { status?: number }).status === 409) { state.ready = false; state.conflict = false; }
-        setLabel('MinIO 待同步'); setNotice(error instanceof Error ? error.message : '存储连接失败；本机画布仍保留');
-      } finally { state.busy = false; if (!stopped) timer = setTimeout(() => void tick(), 3000); }
+        setConflict(session.conflict);
+        setLabel(session.conflict ? '部分修改待处理' : '草稿待同步');
+        setNotice(error instanceof Error ? error.message : '保存失败，请保留页面并导出备份');
+      } finally { if (!stopped) timer = setTimeout(() => void tick(), 750); }
     }
-    void tick(); return () => { stopped = true; clearTimeout(timer); };
+    const persistOnHide = () => { void session.persist().catch(() => {}); };
+    // Keep typing recoverable even while an unrelated network request is stalled.
+    const draftTimer = setInterval(() => { void session.persist().catch(error => {
+      if (!stopped) { setLabel('草稿保存失败'); setNotice(error instanceof Error ? error.message : '请保留页面并导出备份'); }
+    }); }, 500);
+    window.addEventListener('pagehide', persistOnHide);
+    void tick();
+    return () => {
+      stopped = true; session.stopped = true; clearTimeout(timer); clearInterval(draftTimer); unregister();
+      window.removeEventListener('pagehide', persistOnHide);
+      void session.persist().catch(() => {});
+    };
   }, [projectId, canvasId]);
 
-  function restore() {
-    if (!remote || !window.confirm('将用 MinIO 版本恢复当前项目画布。本机当前版本会先保留恢复备份。')) return;
-    refreshLatest();
-    window.localStorage.setItem(`mf-canvas-before-restore/${projectId}/${canvasId}/${Date.now()}`, latest.current);
-    control.current.ready = false; control.current.conflict = false;
-    latest.current = serialize(remote.canvas);
-    window.localStorage.removeItem(`mf-minio-sync/v2/${projectId}/${canvasId}`);
-    setConflict(false); onRestore(remote.canvas);
+  async function adoptServer() {
+    const session = sessionRef.current; if (!session) return;
+    try {
+      await backupDraft(projectId, canvasId, handlers.current.onRead() as DraftCanvas, 'before-adopt-server');
+      const remote = await localApi<RemoteDocument>(`/projects/${projectId}/canvases/${canvasId}`);
+      session.pending = undefined; session.base = remote; session.ready = true;
+      handlers.current.onRestore({ ...remote.canvas, version: 3 }, true); handlers.current.onTitle(remote.title);
+      await session.persist(); session.error = undefined; session.conflict = false; setConflict(false);
+    } catch (error) { setNotice(error instanceof Error ? error.message : '草稿备份失败'); }
   }
-  function keepLocal() {
-    if (!window.confirm('将当前本机画布保存为 MinIO 最新版本？旧版本仍保留在存储历史中。')) return;
-    control.current.conflict = false; control.current.ready = true; control.current.saved = '';
-    setConflict(false); setLabel('等待保存…');
+  async function saveDraftAsCanvas() {
+    try {
+      const draft = handlers.current.onRead(); await backupDraft(projectId, canvasId, draft as DraftCanvas, 'conflict-copy');
+      const id = `canvas_${crypto.randomUUID().replaceAll('-', '')}`;
+      await localApi(`/projects/${projectId}/canvases/${id}`, { method: 'PUT', body: JSON.stringify({ canvas: draft, title: `${handlers.current.title}-草稿副本`, baseRevision: null, createOnly: true }) });
+      setNotice('草稿已另存为独立画布，可在画布列表中选择。当前冲突仍保留，确认后可采用服务端版本。');
+    } catch (error) { setNotice(error instanceof Error ? error.message : '另存失败'); }
   }
   return <div className="local-storage-control">
     <button type="button" onClick={() => setOpen(!open)} title={notice}><Database size={14} />{label}</button>
-    {open && <section className="local-storage-panel"><header><strong>本机存储与 Agent</strong><button onClick={() => setOpen(false)} aria-label="关闭存储面板"><X size={16} /></button></header>
-      <p>{notice}</p><p>{archiveStatus}</p><p>图片、视频、音频按项目保留独立副本。公司原素材不会被移动或删除。</p>
-      {conflict && <div className="max-h-48 overflow-auto"><p>本机 {canvas.nodes.length} 个节点 / 存储 {remote?.canvas.nodes.length || 0} 个节点</p><ul>{differences.slice(0, 30).map((detail, i) => <li key={i}>{detail}</li>)}</ul>{differences.length > 30 && <p>另有 {differences.length - 30} 处差异</p>}</div>}
-      {remote && <p>最近保存：{new Date(remote.savedAt).toLocaleString()}</p>}
-      <div><button disabled={!remote || label === '正在保存…'} onClick={restore}>恢复 MinIO 画布</button>{conflict && <button onClick={keepLocal}>保留本机画布</button>}</div>
-      <p>CLI / MCP 使用方式见项目中的 LOCAL-AGENT.md。生成会计费；需保持公司网页和本画布打开。</p>
+    {open && <section className="local-storage-panel">
+      <header><strong>画布保存与 Agent</strong><button onClick={() => setOpen(false)} aria-label="关闭存储面板"><X size={16} /></button></header>
+      <p>{notice}</p><p>{archiveStatus}</p>
+      {savedAt && <p>最近保存：{new Date(savedAt).toLocaleString()}</p>}
+      {conflict && <div><p>双方修改均已保留。采用服务端版本前，会先保存本机草稿备份。</p><button onClick={() => void saveDraftAsCanvas()}>将草稿另存为画布</button><button onClick={() => void adoptServer()}>采用服务端版本</button></div>}
+      <p>CLI / MCP 可直接编辑已保存画布，无需打开本页面。公司生成和上传仍需 Chrome 登录连接。</p>
     </section>}
   </div>;
 }

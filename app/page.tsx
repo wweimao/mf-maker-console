@@ -1,4 +1,5 @@
 'use client';
+import { publicGenerationError } from '@/lib/generation-errors.mjs';
 /* eslint-disable @next/next/no-img-element */
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
@@ -57,10 +58,10 @@ import { MakerImage, LibraryVideo, MediaConnectionContext, useMakerMedia } from 
 import { AssetLibraryActions } from '@/components/asset-library-actions';
 import { LocalAgentBridge, LocalStoragePanel, type StoredCanvas } from '@/components/local-agent';
 import { localApi, queueLocalArchive } from '@/lib/local-agent';
-import { canvasNodePayload, canvasRevision, canvasSignature, editAgentCanvas, summarizeCanvas, type AgentCanvas, type CanvasCommand } from '@/lib/agent-canvas';
+import { type AgentCanvas } from '@/lib/agent-canvas';
 import { callMakerApi, pingMakerBridge, uploadMakerAsset } from '@/lib/mf-maker-canvas-bridge';
 import type { Asset, BrowseAssetsResponse, GenerationJob, GenerationModel, GenerationModels, Project, ProjectConsumption } from '@/lib/mf-maker-api';
-import { compilePrompt, getNodeInputs, migrateUnifiedCanvas, referenceMentions, removeInputReference } from '@/lib/canvas-graph';
+import { getNodeInputs, migrateUnifiedCanvas, referenceMentions, removeInputReference } from '@/lib/canvas-graph';
 import { connectionUiForZoom } from '@/lib/canvas-handles';
 import { jobPatch, needsJobSync, readWatchedJobs } from '@/lib/canvas-jobs';
 import { replaceNodeMedia } from '@/lib/canvas-replace';
@@ -73,12 +74,11 @@ import { planBatchGeneration, imageTaskCount, batchInputSignature } from '@/lib/
 import { serializeCanvas } from '@/agent/canvas-document.mjs';
 import { createCanvasChangeQueue } from '@/lib/canvas-change-queue';
 import { createBridgeConnection } from '@/lib/bridge-connection';
-import { buildUpscaleRequest, upscaleModels } from '@/lib/video-upscale';
+import { upscaleModels } from '@/lib/video-upscale';
 import { VideoUpscaleControls, VideoUpscaleMetadata } from '@/components/video-upscale-controls';
-import { hydrateAgentUpscale } from '@/lib/agent-upscale';
-import { probeVideoMetadata } from '@/lib/video-metadata';
 import { createCanvasHistory, createDisplayNodeProjector, historyDocument, compactHistorySnapshot, stepCanvasHistory } from '@/lib/canvas-performance';
 import { useVisibleMedia } from '@/components/visible-media';
+import { readDraft, flushCanvasSession } from '@/lib/canvas-drafts';
 
 type NodeKind = 'assets' | 'prompt' | 'imageGen' | 'imageResult' | 'videoGen' | 'videoUpscale' | 'videoResult' | 'group';
 
@@ -228,7 +228,7 @@ export default function Home() {
   const [assetDragActive, setAssetDragActive] = useState(false);
   const [canvasFileDragActive, setCanvasFileDragActive] = useState(false);
   const canvasStore = useRef(new Map<string, { nodes: WorkflowNode[]; edges: Edge[] }>());
-  const backgroundCanvasWritesRef = useRef(new Set<string>());
+  const switchingCanvasRef = useRef(false);
   const activeProjectRef = useRef(projectId);
   const activeCanvasRef = useRef(canvasId);
   const agentCanvasRef = useRef<AgentCanvas>({ projectId, canvasId, nodes, edges });
@@ -300,27 +300,39 @@ export default function Home() {
     deletedCanvasIdsRef.current.set(projectId, deleted);
     let cancelled = false;
     const localTimer = window.setTimeout(() => { if (!cancelled) setCanvasList(mergeCanvasLists([{ id: 'default', title: '原画布' }], valid).filter((item) => !deleted.has(item.id))); }, 0);
-    void Promise.all([
+    let refreshing = false;
+    const refresh = () => {
+      if (refreshing) return;
+      refreshing = true;
+      const registryAtStart = window.localStorage.getItem(canvasListKey(projectId));
+      void Promise.all([
       localApi<Array<{ id: string; title: string }>>(`/projects/${projectId}/canvases`),
       localApi<string[]>(`/projects/${projectId}/canvas-deletions`),
     ]).then(([remote, removed]) => {
       if (cancelled || activeProjectRef.current !== projectId) return;
+      if (window.localStorage.getItem(canvasListKey(projectId)) !== registryAtStart) return;
       window.clearTimeout(localTimer);
       const deleted = new Set(removed.filter((id) => typeof id === 'string' && /^[\w-]{1,120}$/.test(id)));
       deletedCanvasIdsRef.current.set(projectId, deleted);
-      window.localStorage.setItem(canvasDeletedKey(projectId), JSON.stringify([...deleted]));
-      const visible = mergeCanvasLists(remote, valid).filter((item) => !deleted.has(item.id));
-      window.localStorage.setItem(canvasListKey(projectId), JSON.stringify(visible));
+      try { window.localStorage.setItem(canvasDeletedKey(projectId), JSON.stringify([...deleted])); } catch { /* Retain authoritative server registry even if legacy storage is full. */ }
+      let currentLocal = valid;
+      try { currentLocal = JSON.parse(window.localStorage.getItem(canvasListKey(projectId)) || '[]'); } catch { /* Keep valid registry. */ }
+      const visible = mergeCanvasLists(remote, currentLocal).filter((item) => !deleted.has(item.id));
+      try { window.localStorage.setItem(canvasListKey(projectId), JSON.stringify(visible)); } catch { /* Canvas data no longer uses this quota. */ }
       setCanvasList(visible);
-    }).catch(() => {});
-    return () => { cancelled = true; window.clearTimeout(localTimer); };
+    }).catch(() => {}).finally(() => { refreshing = false; });
+    };
+    refresh();
+    const refreshTimer = window.setInterval(refresh, 15000);
+    window.addEventListener('focus', refresh);
+    return () => { cancelled = true; window.clearTimeout(localTimer); window.clearInterval(refreshTimer); window.removeEventListener('focus', refresh); };
   }, [projectId]);
 
   useEffect(() => {
-    const saved = window.localStorage.getItem(canvasKey(demoProjects[0].id, 'default')) || window.localStorage.getItem(`mf-maker-flow/v2/${demoProjects[0].id}`);
-    try {
-      if (!saved) return;
-      const parsed = JSON.parse(saved) as { nodes?: WorkflowNode[]; edges?: Edge[] };
+    let stopped = false;
+    void readDraft(demoProjects[0].id, 'default').then(saved => {
+      if (stopped || !saved) return;
+      const parsed = saved.canvas as unknown as { nodes?: WorkflowNode[]; edges?: Edge[] };
       if (Array.isArray(parsed.nodes) && Array.isArray(parsed.edges)) {
         const migrated = migrateUnifiedCanvas(parsed.nodes, parsed.edges, demoProjects[0].id);
         const initial = { projectId: demoProjects[0].id, nodes: migrated.nodes, edges: migrated.edges };
@@ -328,18 +340,10 @@ export default function Home() {
         setNodes(sanitizeCanvasNodes(migrated.nodes));
         setEdges(migrated.edges);
       }
-    } catch { /* Retain malformed legacy data for recovery. */ }
-    finally { setCanvasReady(true); }
+    }).catch(error => { if (!stopped) setDownloadNotice(`草稿读取失败：${error instanceof Error ? error.message : '请保留原浏览器数据'}`); })
+      .finally(() => { if (!stopped) setCanvasReady(true); });
+    return () => { stopped = true; };
   }, [setEdges, setNodes]);
-
-  useEffect(() => {
-    if (!canvasReady) return;
-    const timer = window.setTimeout(() => {
-      if (altDragRef.current) return;
-      window.localStorage.setItem(canvasKey(projectId, canvasId), JSON.stringify({ version: 3, projectId, nodes, edges }));
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [canvasReady, edges, nodes, projectId, canvasId]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -502,116 +506,59 @@ export default function Home() {
     [setEdges],
   );
 
-  const handleAgentCanvas = useCallback(async (command: CanvasCommand) => {
-    if (!canvasReady || command.projectId !== activeProjectRef.current) throw new Error('请在 Chrome 画布中打开指定项目');
-    const targetCanvasId = command.canvasId || activeCanvasRef.current;
-    if (targetCanvasId !== activeCanvasRef.current) {
-      const key = `${command.projectId}/${targetCanvasId}`;
-      const mutating = !['read', 'prepare'].includes(command.operation);
-      if (mutating) backgroundCanvasWritesRef.current.add(key);
-      try {
-        const endpoint = targetCanvasId === 'default' ? `/projects/${command.projectId}/canvas` : `/projects/${command.projectId}/canvases/${targetCanvasId}`;
-        const remote = await localApi<{ revision: string; title: string; canvas: StoredCanvas } | null>(endpoint);
-        if (!remote?.canvas || remote.canvas.projectId !== command.projectId) throw new Error('目标画布尚未保存到 MinIO，请先在网页中保存');
-        if (activeCanvasRef.current === targetCanvasId || activeProjectRef.current !== command.projectId) throw new Error('画布已切换，请重新读取后重试');
-        let current: AgentCanvas = { projectId: command.projectId, canvasId: targetCanvasId, nodes: remote.canvas.nodes as WorkflowNode[], edges: remote.canvas.edges as Edge[] };
-        const localKey = canvasKey(command.projectId, targetCanvasId);
-        const localRaw = window.localStorage.getItem(localKey);
-        if (localRaw) {
-          let local: StoredCanvas;
-          try { local = JSON.parse(localRaw) as StoredCanvas; } catch { throw new Error('目标画布的本机数据无法读取，请先在网页中处理'); }
-          if (local.projectId !== command.projectId || canvasSignature({ projectId: command.projectId, nodes: local.nodes as WorkflowNode[], edges: local.edges as Edge[] }) !== canvasSignature({ projectId: command.projectId, nodes: current.nodes, edges: current.edges })) throw new Error('目标画布的本机数据与 MinIO 不同，请先在网页中解决同步冲突');
-        }
-        const revision = await canvasRevision(current);
-        if (command.operation === 'read') return { ...summarizeCanvas(current), canvasId: targetCanvasId, revision };
-        if (['prepare', 'claim'].includes(command.operation)) {
-          current = await hydrateAgentUpscale(current, command.nodeId || '', probeVideoMetadata);
-          if (activeCanvasRef.current === targetCanvasId || activeProjectRef.current !== command.projectId) throw new Error('画布已切换，请重新读取后重试');
-          if (window.localStorage.getItem(localKey) !== localRaw) throw new Error('目标画布的本机数据已改变，请重新读取后重试');
-        }
-        if (command.operation === 'prepare') {
-          const payload = canvasNodePayload(current, command.nodeId || '');
-          return { payload, claimToken: JSON.stringify(payload), canvasId: targetCanvasId, revision };
-        }
-        let journalKey = '';
-        if (!['result', 'claim'].includes(command.operation)) {
-          if (!command.requestId) throw new Error('画布修改需要稳定 requestId');
-          journalKey = `mf-agent-edit/v2/${command.projectId}/${targetCanvasId}/${command.requestId}`;
-          const existing = window.localStorage.getItem(journalKey);
-          if (existing) { const saved = JSON.parse(existing); if (saved.command !== JSON.stringify(command)) throw new Error('requestId 已被用于另一项操作'); return saved.result; }
-          if (command.expectedRevision !== revision) throw new Error('画布已改变，Agent 不能覆盖你的修改；请先 canvas_read');
-        }
-        const next = editAgentCanvas(current, command);
-        if (activeCanvasRef.current === targetCanvasId || activeProjectRef.current !== command.projectId) throw new Error('画布已切换，请重新读取后重试');
-        const saved = await localApi<{ revision: string }>(endpoint, { method: 'PUT', body: JSON.stringify({ baseRevision: remote.revision, title: remote.title, canvas: { version: 3, projectId: command.projectId, nodes: next.nodes, edges: next.edges } }) });
-        window.localStorage.setItem(localKey, JSON.stringify({ version: 3, projectId: command.projectId, nodes: next.nodes, edges: next.edges }));
-        window.localStorage.setItem(`mf-minio-sync/v2/${command.projectId}/${targetCanvasId}`, saved.revision);
-        const result = { applied: true, projectId: command.projectId, canvasId: targetCanvasId, nodeId: command.nodeId, requestId: command.requestId };
-        if (journalKey) window.localStorage.setItem(journalKey, JSON.stringify({ command: JSON.stringify(command), result }));
-        return result;
-      } finally { if (mutating) backgroundCanvasWritesRef.current.delete(key); }
-    }
-    if (altDragRef.current) throw new Error('正在拖动节点，请结束拖动后重试');
-    const snapshot = () => ({ ...agentCanvasRef.current, nodes: agentCanvasRef.current.nodes.map((node) => liveTextDrafts.has(node.id) ? { ...node, data: { ...node.data, prompt: liveTextDrafts.get(node.id) } } : node) });
-    let current = snapshot(); const signature = canvasSignature(current);
-    const revision = await canvasRevision(current);
-    if (signature !== canvasSignature(snapshot()) || command.projectId !== activeProjectRef.current) throw new Error('画布正在变化，请重新读取后重试');
-    const currentCanvasId = activeCanvasRef.current;
-    if (command.operation === 'read') return { ...summarizeCanvas(current), canvasId: currentCanvasId, revision };
-    if (['prepare', 'claim'].includes(command.operation)) {
-      current = await hydrateAgentUpscale(current, command.nodeId || '', probeVideoMetadata);
-      if (signature !== canvasSignature(snapshot()) || command.projectId !== activeProjectRef.current || currentCanvasId !== activeCanvasRef.current) throw new Error('画布正在变化，请重新读取后重试');
-    }
-    if (command.operation === 'prepare') {
-      const payload = canvasNodePayload(current, command.nodeId || '');
-      return { payload, claimToken: JSON.stringify(payload), canvasId: currentCanvasId, revision };
-    }
-    if (command.operation !== 'result' && command.operation !== 'claim') {
-      if (!command.requestId) throw new Error('画布修改需要稳定 requestId');
-      const journalKey = `mf-agent-edit/v2/${command.projectId}/${currentCanvasId}/${command.requestId}`;
-      const existing = window.localStorage.getItem(journalKey);
-      if (existing) { const saved = JSON.parse(existing); if (saved.command !== JSON.stringify(command)) throw new Error('requestId 已被用于另一项操作'); return saved.result; }
-      if (command.expectedRevision !== revision) throw new Error('画布已改变，Agent 不能覆盖你的修改；请先 canvas_read');
-    }
-    const next = editAgentCanvas(current, command);
-    // Persist before acknowledgement; live UI and localStorage commit in one synchronous turn.
-    if (currentCanvasId !== activeCanvasRef.current) throw new Error('画布已切换，请重新读取后重试');
-    window.localStorage.setItem(canvasKey(command.projectId, currentCanvasId), JSON.stringify({ version: 3, ...next }));
-    agentCanvasRef.current = next;
-    if (command.prompt !== undefined && command.nodeId) liveTextDrafts.delete(command.nodeId);
-    setNodes(next.nodes as WorkflowNode[]); setEdges(next.edges as Edge[]);
-    const result = { applied: true, projectId: command.projectId, canvasId: currentCanvasId, nodeId: command.nodeId, requestId: command.requestId };
-    if (!['result', 'claim'].includes(command.operation)) window.localStorage.setItem(`mf-agent-edit/v2/${command.projectId}/${currentCanvasId}/${command.requestId}`, JSON.stringify({ command: JSON.stringify(command), result }));
-    return result;
-  }, [canvasReady, setEdges, setNodes]);
+  const rememberAgentCanvasTitle = useRef((targetProject: string, targetCanvas: string, title: string) => {
+    let registry: Array<{ id: string; title: string }> = [];
+    try { registry = JSON.parse(window.localStorage.getItem(canvasListKey(targetProject)) || '[]'); } catch { /* Remote title remains authoritative. */ }
+    try { window.localStorage.setItem(canvasListKey(targetProject), JSON.stringify(mergeCanvasLists([{ id: targetCanvas, title }], registry))); } catch { /* Server registry is durable; a full legacy localStorage must not block updates. */ }
+    if (activeProjectRef.current === targetProject) setCanvasList(previous => mergeCanvasLists([{ id: targetCanvas, title }], previous));
+  });
 
-  const restoreStoredCanvas = useCallback((stored: StoredCanvas) => {
+  const handleAgentCanvas = useCallback(async () => {
+    throw new Error('画布操作已迁移到网关事务接口，请更新网关后重连 Agent');
+  }, []);
+
+  const restoreStoredCanvas = useCallback((stored: StoredCanvas, discardDrafts = false) => {
     if (stored.projectId !== activeProjectRef.current) return;
+    if (discardDrafts) liveTextDrafts.clear();
     const restored = migrateUnifiedCanvas(stored.nodes as WorkflowNode[], stored.edges as Edge[], stored.projectId);
-    liveTextDrafts.clear();
-    setNodes(sanitizeCanvasNodes(restored.nodes)); setEdges(restored.edges); setSelectedNodeId(null);
+    const current = agentCanvasRef.current;
+    const oldNodes = new Map(current.nodes.map(n => [n.id, n]));
+    const nextNodes = sanitizeCanvasNodes(restored.nodes).map(node => {
+      const old = oldNodes.get(node.id) as WorkflowNode | undefined;
+      if (!old) return node;
+      if (serializeCanvas({ projectId: stored.projectId, nodes: [old], edges: [] }) === serializeCanvas({ projectId: stored.projectId, nodes: [node], edges: [] })) return old;
+      return { ...node, selected: old.selected, dragging: old.dragging, measured: old.measured, data: { ...node.data, ...(old.data.outputAssetId === node.data.outputAssetId && old.data.outputUrl ? { outputUrl: old.data.outputUrl } : {}) } };
+    });
+    for (const id of liveTextDrafts.keys()) {
+      const node = nextNodes.find(n => n.id === id);
+      if (!node) liveTextDrafts.delete(id); else liveTextDrafts.set(id, node.data.prompt || '');
+    }
+    agentCanvasRef.current = { ...current, nodes: nextNodes, edges: restored.edges };
+    setNodes(nextNodes); setEdges(restored.edges);
   }, [setEdges, setNodes]);
 
   const switchCanvas = useCallback(
-    (nextProjectId: string, nextCanvasId = 'default') => {
+    async (nextProjectId: string, nextCanvasId = 'default') => {
       if (nextProjectId === projectId && nextCanvasId === canvasId) return;
       if (nodeSubmitLocks.current.size || batchBusyRef.current) { window.alert('正在提交生成任务，请提交完成后再切换画布。'); return; }
-      if (backgroundCanvasWritesRef.current.size) { window.alert('Agent 正在保存另一张画布，请稍后切换'); return; }
+      if (switchingCanvasRef.current) return;
+      switchingCanvasRef.current = true;
+      try {
+      const draft = await readDraft(nextProjectId, nextCanvasId);
+      await flushCanvasSession(projectId, canvasId);
+      const liveNodes = agentCanvasRef.current.nodes as WorkflowNode[];
+      const liveEdges = agentCanvasRef.current.edges as Edge[];
       const drag = altDragRef.current;
       const transientIds = new Set(drag?.ids.values());
-      const savedNodes = nodes.filter((node) => !transientIds.has(node.id)).map((node) => {
+      const savedNodes = liveNodes.filter((node) => !transientIds.has(node.id)).map((node) => {
         const original = drag?.originals.find((item) => item.id === node.id);
         return original ? { ...node, position: original.position, dragging: false } : node;
       });
-      const savedEdges = edges.filter((edge) => !transientIds.has(edge.source) && !transientIds.has(edge.target));
+      const savedEdges = liveEdges.filter((edge) => !transientIds.has(edge.source) && !transientIds.has(edge.target));
       canvasStore.current.set(`${projectId}/${canvasId}`, { nodes: savedNodes, edges: savedEdges });
       while (canvasStore.current.size > 2) canvasStore.current.delete(canvasStore.current.keys().next().value!);
-      window.localStorage.setItem(canvasKey(projectId, canvasId), JSON.stringify({ version: 3, projectId, nodes: savedNodes, edges: savedEdges }));
       let nextCanvas: { nodes: WorkflowNode[]; edges: Edge[] } | undefined;
-      try {
-        const saved = window.localStorage.getItem(canvasKey(nextProjectId, nextCanvasId)) || (nextCanvasId === 'default' ? window.localStorage.getItem(`mf-maker-flow/v2/${nextProjectId}`) : null);
-        nextCanvas = saved ? JSON.parse(saved) : undefined;
-      } catch { nextCanvas = undefined; }
+      if (draft) nextCanvas = draft.canvas as unknown as { nodes: WorkflowNode[]; edges: Edge[] };
       nextCanvas ??= canvasStore.current.get(`${nextProjectId}/${nextCanvasId}`);
       nextCanvas ??= { nodes: [], edges: [] };
       nextCanvas = migrateUnifiedCanvas(nextCanvas.nodes, nextCanvas.edges, nextProjectId);
@@ -645,22 +592,26 @@ export default function Home() {
       const initial = { projectId: nextProjectId, nodes: nextCanvas.nodes, edges: nextCanvas.edges };
       canvasHistoryRef.current = createCanvasHistory(compactHistorySnapshot(initial), undefined, undefined, historyDocument(initial));
       setSelectedNodeId(null);
+      } catch (error) { setDownloadNotice(error instanceof Error ? error.message : '画布切换前保存失败，请先导出备份'); }
+      finally { switchingCanvasRef.current = false; }
     },
-    [canvasId, edges, nodes, projectId, setAssetPickerOpen, setEdges, setNodes],
+    [canvasId, projectId, setAssetPickerOpen, setEdges, setNodes],
   );
 
   useEffect(() => {
-    if (deletedCanvasIdsRef.current.get(projectId)?.has(canvasId)) switchCanvas(projectId, 'default');
+    if (deletedCanvasIdsRef.current.get(projectId)?.has(canvasId)) void switchCanvas(projectId, 'default');
   }, [canvasId, canvasList, projectId, switchCanvas]);
 
-  const createCanvas = useCallback(() => {
+  const createCanvas = useCallback(async () => {
     const id = `canvas_${crypto.randomUUID().replaceAll('-', '')}`;
     const title = `画布 ${canvasList.length + 1}`;
     const next = mergeCanvasLists(canvasList, [{ id, title }]);
-    window.localStorage.setItem(canvasListKey(projectId), JSON.stringify(next));
-    window.localStorage.setItem(canvasKey(projectId, id), JSON.stringify({ version: 3, projectId, nodes: [], edges: [] }));
+    try {
+    await localApi(`/projects/${projectId}/canvases/${id}`, { method: 'PUT', body: JSON.stringify({ title, canvas: { version: 3, projectId, nodes: [], edges: [] }, baseRevision: null, createOnly: true }) });
+    try { window.localStorage.setItem(canvasListKey(projectId), JSON.stringify(next)); } catch { /* Server list remains available. */ }
     setCanvasList(next);
-    switchCanvas(projectId, id);
+    await switchCanvas(projectId, id);
+    } catch (error) { setDownloadNotice(error instanceof Error ? error.message : '新建画布失败'); }
   }, [canvasList, projectId, switchCanvas]);
 
   const rememberParameters = useCallback((data: WorkflowData) => {
@@ -1023,7 +974,7 @@ export default function Home() {
 
   // Derive subscriptions from persisted jobs, so reload/reconnect/project return
   // resumes monitoring. Terminal server states stop it; elapsed time never does.
-  const jobWatchKey = JSON.stringify(nodes.filter((node) => needsJobSync(node.data)).map((node) => ({ id: node.id, jobId: node.data.jobId!, type: node.data.kind === 'videoUpscale' ? 'video_super_resolution' : node.data.kind.startsWith('video') ? 'video' : 'image' })).sort((a, b) => a.id.localeCompare(b.id)));
+  const jobWatchKey = JSON.stringify(nodes.filter((node) => !node.data.agentRequestId && needsJobSync(node.data)).map((node) => ({ id: node.id, jobId: node.data.jobId!, type: node.data.kind === 'videoUpscale' ? 'video_super_resolution' : node.data.kind.startsWith('video') ? 'video' : 'image' })).sort((a, b) => a.id.localeCompare(b.id)));
   useEffect(() => {
     if (bridgeState !== 'connected' || jobWatchKey === '[]') return;
     const watched = JSON.parse(jobWatchKey) as Array<{ id: string; jobId: string; type: 'image' | 'video' | 'video_super_resolution' }>;
@@ -1073,164 +1024,52 @@ export default function Home() {
     if (nodeSubmitLocks.current.has(lock)) return;
     nodeSubmitLocks.current.add(lock);
     try {
-    if (activeProjectRef.current !== projectId || activeCanvasRef.current !== canvasId) return;
-    const nodes = agentCanvasRef.current.nodes as WorkflowNode[];
-    const edges = agentCanvasRef.current.edges as Edge[];
-    if (bridgeState !== 'connected') {
-      window.alert('当前是界面预览。安装并启用本地连接插件后，才会使用已登录的 MF-Maker 提交任务。');
-      return;
-    }
-    const node = nodes.find((item) => item.id === nodeId);
-    if (!node || !['imageGen', 'videoGen', 'videoUpscale'].includes(node.data.kind)) return;
-    if (node.data.status === 'running' || node.data.agentPending || needsJobSync(node.data)) return;
-    const targetProjectId = projectId;
-    if (node.data.kind === 'videoUpscale') {
-      let submitted = false;
-      try {
-        const available = await loadGenerationModels();
-        if (activeProjectRef.current !== projectId || activeCanvasRef.current !== canvasId) return;
-        const current = agentCanvasRef.current;
-        const request = buildUpscaleRequest(current, nodeId);
-        if (expectedInput && batchInputSignature(current, nodeId) !== expectedInput) throw new Error('视频超分输入已改变，请重新确认批量任务');
-        if (!available?.videoSuperResolution.some((model) => model.id === request.model)) throw new Error('所选视频超分模型当前不可用，请重新同步模型');
-        const source = await callMakerApi<Asset>(`/projects/${projectId}/assets/${request.sourceAssetId}`);
-        if (source.id !== request.sourceAssetId || source.projectId !== projectId || source.type !== 'video') throw new Error('源视频不属于当前项目或类型不正确');
-        if (activeProjectRef.current !== projectId || activeCanvasRef.current !== canvasId) return;
-        if (JSON.stringify(buildUpscaleRequest(agentCanvasRef.current, nodeId)) !== JSON.stringify(request)) throw new Error('源视频或超分参数已改变，请重新提交');
-        submitted = true;
-        updateNodeData(nodeId, { status: 'running', agentRequestId: undefined, agentPending: false, subtitle: '正在提交视频超分…', error: undefined, jobId: undefined, progress: undefined });
-        const job = await callMakerApi<GenerationJob>(`/projects/${projectId}/generation-jobs`, { method: 'POST', body: JSON.stringify(request) });
-        if (job.projectId !== projectId || job.type !== 'video_super_resolution') throw new Error('后台返回任务归属异常，请到公司资源页核对，勿重复提交');
-        if (activeProjectRef.current === projectId && activeCanvasRef.current === canvasId) updateNodeData(nodeId, jobPatch(job));
-      } catch (error) {
-        if (activeProjectRef.current === projectId && activeCanvasRef.current === canvasId) updateNodeData(nodeId, { status: 'failed', subtitle: submitted ? '超分提交未完成，请核对后台任务' : '视频超分待修正', error: error instanceof Error ? error.message : '视频超分提交失败' });
+      if (bridgeState !== 'connected') throw new Error('请先连接已登录的公司网站');
+      await flushCanvasSession(projectId, canvasId);
+      if (activeProjectRef.current !== projectId || activeCanvasRef.current !== canvasId) return;
+      const current = { ...agentCanvasRef.current, nodes: agentCanvasRef.current.nodes.map(n => liveTextDrafts.has(n.id) ? { ...n, data: { ...n.data, prompt: liveTextDrafts.get(n.id) } } : n) };
+      const node = current.nodes.find(n => n.id === nodeId);
+      if (!node || !['imageGen', 'videoGen', 'videoUpscale'].includes(node.data.kind)) return;
+      if (node.data.status === 'running' || node.data.agentPending || needsJobSync(node.data as WorkflowData)) return;
+      if (expectedInput && batchInputSignature(current, nodeId) !== expectedInput) throw new Error('节点输入已改变，请重新确认批量任务');
+      const available = await loadGenerationModels();
+      const type = node.data.kind === 'videoUpscale' ? 'videoSuperResolution' : node.data.kind === 'imageGen' ? 'image' : 'video';
+      const model = available?.[type].find(m => m.id === node.data.model);
+      if (!model) throw new Error('所选模型当前不可用，请重新选择模型');
+      const allowed = type === 'videoSuperResolution' ? ['model', 'resolution', 'ratio', 'outputResolution', 'outputFps', 'outputBitrate', 'upscaleZoom', 'cropX', 'cropY', 'enhanceStyle', 'scene', 'bitDepth'] : ['model', 'resolution', 'ratio', 'quality', 'videoMode', 'duration', 'generateAudio'];
+      const parameters = Object.fromEntries(allowed.filter(key => node.data[key] !== undefined).map(key => [key, node.data[key]]));
+      if (type !== 'videoSuperResolution') {
+        parameters.resolution = type === 'image' ? chooseOption(model.sizeOptions, node.data.resolution as string, model.defaultSizeOption || '2K') : chooseOption(model.resolutionOptions, node.data.resolution as string, '720p');
+        parameters.ratio = chooseOption(model.ratioOptions, node.data.ratio as string, type === 'video' ? 'adaptive' : '1:1');
+        if (type === 'video') parameters.duration = modelDuration(model, node.data.duration as number).value;
       }
-      return;
-    }
-    const input = getNodeInputs(nodeId, nodes, edges, targetProjectId);
-    const inputTexts = input.texts.map((text) => ({ ...text, text: liveTextDrafts.get(text.id) ?? text.text }));
-    const referenceAssets = input.assets;
-    if (edges.some((edge) => edge.target === nodeId && nodes.find((source) => source.id === edge.source)?.data.mediaDeleted)) return window.alert('参考素材已被删除，请先替换素材或移除对应连线，再生成。');
-    const referenceImages = referenceAssets.filter((asset) => asset.type === 'image');
-    const mode = node.data.videoMode || 'first_frame';
-    const submittedReferences = node.data.kind === 'imageGen' ? referenceImages : mode === 'multimodal' ? referenceAssets : mode === 'text_to_video' ? [] : referenceImages.slice(0, mode === 'first_last_frame' ? 2 : 1);
-    let submittedPrompt: string;
-    try { submittedPrompt = compilePrompt(liveTextDrafts.get(nodeId) ?? node.data.prompt ?? '', submittedReferences, inputTexts); }
-    catch (error) { window.alert(error instanceof Error ? error.message : '参考图无效'); return; }
-    if (!submittedPrompt.trim()) return window.alert('请在当前节点填写描述，或连接一个文本节点。');
-
-    const modelType = node.data.kind === 'imageGen' ? 'image' : 'video';
-    const latestModels = await loadGenerationModels();
-    if (activeProjectRef.current !== targetProjectId) return;
-    if (expectedInput) {
-      try {
-        const current = { ...agentCanvasRef.current, nodes: agentCanvasRef.current.nodes.map((item) => ({ ...item, data: { ...item.data, prompt: liveTextDrafts.get(item.id) ?? item.data.prompt } })) };
-        if (batchInputSignature(current, nodeId) !== expectedInput) throw new Error('提示词、参考或数量已改变');
-      } catch { setDownloadNotice(`“${node.data.title}”的输入已改变，本次跳过；请重新确认后生成。`); return; }
-    }
-    const availableModels = latestModels?.[modelType] ?? [];
-    const activeModel = availableModels.find((model) => model.id === node.data.model) ?? availableModels[0];
-    if (!activeModel) {
-      window.alert(`平台当前没有返回可用的${modelType === 'image' ? '图片' : '视频'}模型，请确认该项目已开放模型后重试。`);
-      return;
-    }
-    const resolution = modelType === 'image'
-      ? chooseOption(activeModel.sizeOptions, node.data.resolution, activeModel.defaultSizeOption || '2K')
-      : chooseOption(activeModel.resolutionOptions, node.data.resolution, '720p');
-    const ratio = chooseOption(activeModel.ratioOptions, node.data.ratio, modelType === 'video' ? 'adaptive' : '1:1');
-    const duration = modelDuration(activeModel, node.data.duration).value;
-    updateNodeData(nodeId, {
-      model: activeModel.id,
-      resolution,
-      ratio,
-      ...(modelType === 'video' ? { duration } : {}),
-    });
-
-    if (node.data.kind === 'imageGen') {
-      const batchCount = imageTaskCount(node.data.batchCount);
+      const base = `/projects/${projectId}/canvases/${canvasId}`;
+      if (expectedInput && batchInputSignature(agentCanvasRef.current, nodeId) !== expectedInput) throw new Error('批量任务输入在预检期间已改变，请重新确认');
+      const stored = await localApi<{ revision: string }>(base);
+      const operations: Record<string, unknown>[] = [{ operation: 'update', nodeId, parameters }];
       const resultIds = [nodeId];
-      const submittedIds = new Set<string>();
-      try {
-        updateNodeData(nodeId, { status: 'running', agentRequestId: undefined, agentPending: false, subtitle: '正在提交…', error: undefined, jobId: undefined, progress: undefined });
-        const addedResults: WorkflowNode[] = [];
-        while (resultIds.length < batchCount) {
-          const index = resultIds.length;
-          const id = `${nodeId}-result-${Date.now()}-${index}`;
-          resultIds.push(id);
-          addedResults.push({ id, type: 'workflow', position: { x: node.position.x + index * 350, y: node.position.y }, data: { ...node.data, projectId: targetProjectId, kind: 'imageGen', title: `${node.data.title} · ${index + 1}`, batchCount: 1, agentRequestId: undefined, agentPending: false, outputAssetId: undefined, outputUrl: undefined, jobId: undefined, cost: undefined, subtitle: '等待提交', status: 'waiting' } });
-        }
-        if (addedResults.length) {
-          setNodes((current) => [...current, ...addedResults]);
-          setEdges((current) => [...current, ...addedResults.flatMap((item) => edges.filter((edge) => edge.target === nodeId).map((edge) => ({ ...edge, id: `${edge.source}-${item.id}`, target: item.id })))]);
-        }
-        for (let index = 0; index < batchCount; index += 1) {
-          if (activeProjectRef.current !== targetProjectId) break;
-          const job = await callMakerApi<GenerationJob>(`/projects/${targetProjectId}/generation-jobs`, {
-            method: 'POST',
-            body: JSON.stringify({
-              type: 'image',
-              prompt: submittedPrompt,
-              model: activeModel.id,
-              parameters: {
-                resolution,
-                ratio,
-                quality: node.data.quality || 'high',
-                referenceImageAssetIds: referenceImages.map((asset) => asset.id),
-              },
-            }),
-          });
-          if (activeProjectRef.current !== targetProjectId) break;
-          submittedIds.add(resultIds[index]);
-          updateNodeData(resultIds[index], jobPatch(job));
-        }
-      } catch (error) {
-        if (activeProjectRef.current === targetProjectId) for (const id of resultIds) {
-          if (!submittedIds.has(id)) updateNodeData(id, { status: 'failed', jobId: undefined, subtitle: '提交失败', error: error instanceof Error ? error.message : '提交失败' });
-        }
+      const count = node.data.kind === 'imageGen' ? imageTaskCount(node.data.batchCount) : 1;
+      const origin = absolutePosition(node, current.nodes);
+      for (let index = 1; index < count; index++) {
+        const id = `image_${crypto.randomUUID().replaceAll('-', '')}`; resultIds.push(id);
+        operations.push({ operation: 'create', nodeId: id, kind: 'imageGen', title: `${node.data.title} · ${index + 1}`, prompt: node.data.prompt || '', parameters, position: { x: origin.x + index * 350, y: origin.y } });
+        for (const edge of current.edges.filter(e => e.target === nodeId)) operations.push({ operation: 'connect', source: edge.source, target: id });
       }
-      return;
-    }
-
-    const referenceVideos = referenceAssets.filter((asset) => asset.type === 'video');
-    const referenceAudio = referenceAssets.filter((asset) => asset.type === 'audio');
-    const primaryAssetId = referenceImages[0]?.id;
-    const videoMode = node.data.videoMode || 'first_frame';
-    if ((videoMode === 'first_frame' || videoMode === 'first_last_frame') && !primaryAssetId) return window.alert('请先完成一张图片，或在参考素材节点选择图片。');
-    if (videoMode === 'multimodal' && !primaryAssetId && !referenceVideos.length && !referenceAudio.length) return window.alert('全能参考模式请至少连接一项图片、视频或音频素材。');
-    const lastFrameAssetId = referenceImages[1]?.id;
-    if (videoMode === 'first_last_frame' && !lastFrameAssetId) return window.alert('首尾帧模式至少需要两张图片：第一张作为首帧，第二张作为尾帧。');
-    try {
-      updateNodeData(nodeId, { status: 'running', agentRequestId: undefined, agentPending: false, subtitle: '正在提交…', error: undefined, jobId: undefined, progress: undefined });
-      const job = await callMakerApi<GenerationJob>(`/projects/${targetProjectId}/generation-jobs`, {
-        method: 'POST',
-        body: JSON.stringify({
-          type: 'video',
-          prompt: submittedPrompt,
-          model: activeModel.id,
-          parameters: {
-            videoMode,
-            resolution,
-            ratio,
-            duration,
-            generateAudio: node.data.generateAudio !== false,
-            ...(videoMode === 'first_frame' || videoMode === 'first_last_frame' ? { firstFrameAssetId: primaryAssetId } : {}),
-            ...(videoMode === 'first_last_frame' ? { lastFrameAssetId } : {}),
-            referenceImageAssetIds: videoMode === 'multimodal'
-              ? referenceImages.map((asset) => asset.id)
-              : [],
-            referenceVideoAssetIds: videoMode === 'multimodal' ? referenceVideos.map((asset) => asset.id) : [],
-            referenceAudioAssetIds: videoMode === 'multimodal' ? referenceAudio.map((asset) => asset.id) : [],
-          },
-        }),
-      });
-      if (activeProjectRef.current !== targetProjectId) return;
-      updateNodeData(nodeId, jobPatch(job));
+      await localApi(`${base}/batch`, { method: 'POST', body: JSON.stringify({ requestId: `ui_edit_${crypto.randomUUID().replaceAll('-', '')}`, expectedRevision: stored.revision, operations }) });
+      await flushCanvasSession(projectId, canvasId);
+      for (const id of resultIds) {
+        const latest = await localApi<{ revision: string }>(base);
+        const requestId = `ui_gen_${crypto.randomUUID().replaceAll('-', '')}`;
+        const result = await localApi<{ state: string; error?: string }>(`${base}/generate`, { method: 'POST', signal: AbortSignal.timeout(150000), body: JSON.stringify({ nodeId: id, requestId, expectedRevision: latest.revision, confirmPaid: true }) });
+        if (['unknown', 'rejected'].includes(result.state)) throw new Error(result.error || '提交结果待核对，请勿重复生成');
+      }
+      await flushCanvasSession(projectId, canvasId);
     } catch (error) {
-      if (activeProjectRef.current === targetProjectId) updateNodeData(nodeId, { status: 'failed', subtitle: '提交失败', error: error instanceof Error ? error.message : '提交失败' });
-    }
+      setDownloadNotice(error instanceof Error ? error.message : '生成提交未完成，请核对节点任务状态');
+      // Read the durable claim even if the paid response was lost; never blindly submit again.
+      await flushCanvasSession(projectId, canvasId).catch(() => {});
     } finally { nodeSubmitLocks.current.delete(lock); }
-  // oxlint-disable-next-line react/react-compiler -- Async submission reads these callbacks inside try/finally; keep their current closures.
-  }, [bridgeState, canvasId, loadGenerationModels, projectId, setEdges, setNodes, updateNodeData]);
+  }, [bridgeState, canvasId, loadGenerationModels, projectId]);
 
   const liveBatchCanvas = () => ({ ...agentCanvasRef.current, nodes: agentCanvasRef.current.nodes.map((node) => ({ ...node, data: { ...node.data, prompt: liveTextDrafts.get(node.id) ?? node.data.prompt } })) });
   const openBatchGeneration = () => {
@@ -1536,8 +1375,8 @@ export default function Home() {
         <Badge className="hidden border-white/10 text-muted-foreground lg:inline-flex" variant="outline">{project.tasks} 个计费任务</Badge>
 
         <div className="ml-auto flex items-center gap-2">
-          <LocalAgentBridge key={`${projectId}/${canvasId}`} connected={bridgeState === 'connected' && canvasReady} projectId={projectId} onCanvasCommand={handleAgentCanvas} />
-          {canvasReady && <LocalStoragePanel key={`${projectId}/${canvasId}`} projectId={projectId} canvasId={canvasId} title={canvasTitle} canvas={{ version: 3, projectId, nodes, edges }} onRestore={restoreStoredCanvas} />}
+          <LocalAgentBridge key={`${projectId}/${canvasId}`} connected={bridgeState === 'connected' && canvasReady} projectId={projectId} canvasId={canvasId} onCanvasCommand={handleAgentCanvas} />
+          {canvasReady && <LocalStoragePanel key={`${projectId}/${canvasId}`} projectId={projectId} canvasId={canvasId} title={canvasTitle} canvas={{ version: 3, projectId, nodes, edges }} onRead={() => activeProjectRef.current !== projectId || activeCanvasRef.current !== canvasId ? { version: 3, projectId, nodes, edges } : ({ version: 3, projectId, nodes: agentCanvasRef.current.nodes.map(node => liveTextDrafts.has(node.id) ? { ...node, data: { ...node.data, prompt: liveTextDrafts.get(node.id) } } : node), edges: agentCanvasRef.current.edges })} onTitle={title => rememberAgentCanvasTitle.current(projectId, canvasId, title)} onRestore={restoreStoredCanvas} />}
           <div className="relative hidden md:block">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') focusSearchResult(); }} className="h-8 w-44 rounded-lg border border-white/8 bg-white/[0.035] pl-8 pr-2 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/40" placeholder="搜索节点 / 素材" />
@@ -1927,9 +1766,9 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data, selected, id }: 
             {data.status === 'running' ? <span className="unified-generating">生成中 {typeof data.progress === 'number' ? `${data.progress}%` : '…'}</span> : <>{isVideo ? <Video /> : isAsset ? <Images /> : <ImageIcon />}<span>{isAsset ? '从素材库添加素材' : selected ? '在下方输入描述开始创作' : '点击开始创作'}</span></>}
           </div>}
         {url && data.status === 'running' && <div className="unified-running-overlay">正在重新生成…</div>}
-        {data.status === 'failed' && <div className="canvas-job-status is-failed">{data.subtitle || '生成失败'} · 可修改后重新生成</div>}
+        {data.status === 'failed' && <div className="canvas-job-status is-failed">{publicGenerationError(data.subtitle || '生成失败')} · 可修改后重新生成</div>}
         {data.status === 'waiting' && data.jobId && <div className="canvas-job-status">{data.subtitle || '正在同步任务状态'}</div>}
-        {data.error && <div className="unified-error">{data.error}</div>}
+        {data.error && <div className="unified-error">{publicGenerationError(data.error)}</div>}
       </div>
       <Handle className="unified-handle" position={Position.Right} type="source" />
       <button type="button" title="添加下游节点" aria-label="添加下游节点" className="nodrag nopan unified-add" onClick={(event) => window.dispatchEvent(new CustomEvent('mf-canvas-add-after', { detail: { nodeId: id, x: event.clientX + 16, y: event.clientY - 90 } }))}><Plus /></button>
@@ -1977,7 +1816,7 @@ function StableTextEditor({ nodeId, value, className, ariaLabel, placeholder }: 
     setDraft(value);
     liveTextDrafts.set(nodeId, value);
   }, [draft, nodeId, value]);
-  return <textarea ref={textarea} aria-label={ariaLabel} className={className} value={draft} placeholder={placeholder}
+  return <textarea ref={textarea} data-node-id={nodeId} aria-label={ariaLabel} className={className} value={draft} placeholder={placeholder}
     onChange={(event) => { const next = event.target.value; liveTextDrafts.set(nodeId, next); setDraft(next); }}
     onBlur={() => { if (value !== draft) dispatchNodeField(nodeId, 'prompt', draft); }} />;
 }
@@ -2038,7 +1877,7 @@ function PromptEditor({ data, nodeId }: { data: WorkflowData; nodeId: string }) 
         <button type="button" className="composer-reference-add" title="从画布引用素材" onClick={() => window.dispatchEvent(new CustomEvent('mf-canvas-pick-reference', { detail: { nodeId } }))}><Plus /></button>
       </div>
       <div className="composer-input-wrap">
-        <textarea ref={textarea} aria-label="当前节点提示词" className="nodrag nopan nowheel composer-textarea" value={prompt}
+        <textarea ref={textarea} data-node-id={nodeId} aria-label="当前节点提示词" className="nodrag nopan nowheel composer-textarea" value={prompt}
           onChange={(event) => {
             const selection = { start: event.target.selectionStart, end: event.target.selectionEnd };
             pendingSelection.current = selection;
@@ -2124,10 +1963,6 @@ function formatMoney(value: number) {
 
 function assetTypeLabel(type: Asset['type']) {
   return { image: '图片', video: '视频', audio: '音频', file: '文件' }[type];
-}
-
-function canvasKey(projectId: string, canvasId = 'default') {
-  return canvasId === 'default' ? `mf-maker-flow/v3/${projectId}` : `mf-maker-flow/v4/${projectId}/${canvasId}`;
 }
 
 function canvasListKey(projectId: string) {

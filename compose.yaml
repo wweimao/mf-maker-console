@@ -53,7 +53,8 @@ services:
   gateway:
     image: local/mf-canvas-agent:latest
     build:
-      context: ./agent
+      context: .
+      dockerfile: agent/Dockerfile
     init: true
     restart: unless-stopped
     depends_on:
@@ -67,6 +68,7 @@ services:
       MEDIA_ORIGINS: "http://192.168.100.16:9000,http://192.168.100.16:3000,https://ark-acg-cn-beijing.tos-cn-beijing.volces.com,https://algeng-video-infer.oss-cn-shanghai.aliyuncs.com,https://2132054593-amk-2124759859-default-393804.vod.cn-north-1.volcvideo.com"
     volumes:
       - local-secrets:/secrets:ro
+      - canvas-database:/data
     networks: [default, storage]
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
@@ -78,6 +80,7 @@ services:
 volumes:
   canvas-runtime:
   local-secrets:
+  canvas-database:
 networks:
   storage:
     internal: true

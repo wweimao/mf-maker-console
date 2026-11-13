@@ -1,3 +1,5 @@
+import { publicGenerationError, publicErrorFields } from './generation-errors.mjs';
+
 export type AssetType = 'image' | 'video' | 'audio' | 'file';
 export type GenerationType = 'image' | 'video' | 'video_super_resolution';
 export type GenerationStatus = 'pending' | 'running' | 'succeeded' | 'failed' | 'cancelled';
@@ -147,7 +149,8 @@ export interface UploadAssetOptions {
 }
 
 export class MfMakerApi {
-  constructor(private readonly apiRoot = '/api') {}
+  private readonly apiRoot: string;
+  constructor(apiRoot = '/api') { this.apiRoot = apiRoot; }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const headers = new Headers(init?.headers);
@@ -161,10 +164,10 @@ export class MfMakerApi {
     if (!response.ok) {
       const detail = await response.json().catch(() => null) as { error?: { message?: string }; message?: string } | null;
       const message = detail?.error?.message ?? detail?.message ?? `请求失败 (${response.status})`;
-      throw new Error(message);
+      throw new Error(publicGenerationError(message));
     }
 
-    return response.json() as Promise<T>;
+    return publicErrorFields(await response.json()) as T;
   }
 
   listProjects() {

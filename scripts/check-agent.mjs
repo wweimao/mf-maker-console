@@ -27,10 +27,12 @@ try {
   const handshake = await request('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'local-host-check', version: '1.0.0' } });
   assert.equal(handshake.serverInfo.name, 'mf-canvas-local');
   send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-  const listed = await request('tools/list', {}); assert.equal(listed.tools.length, 18);
+  const listed = await request('tools/list', {}); assert.equal(listed.tools.length, 30);
+  assert.equal(listed.tools.find(t => t.name === 'canvas_delete_nodes').annotations.destructiveHint, true);
+  for (const name of ['upload_asset', 'canvas_group', 'canvas_ungroup', 'canvas_arrange', 'canvas_create', 'canvas_duplicate', 'canvas_rename', 'canvas_delete_empty']) assert(listed.tools.some(t => t.name === name));
   assert(listed.tools.some((tool) => tool.name === 'canvas_generate'));
   assert(listed.tools.find((tool) => tool.name === 'canvas_create_node').inputSchema.properties.kind.enum.includes('videoUpscale'));
   assert(listed.tools.find((tool) => tool.name === 'jobs').inputSchema.properties.type.enum.includes('video_super_resolution'));
   const result = await request('tools/call', { name: 'status', arguments: {} }); assert(!result.isError);
-  console.log('PASS: host MCP launcher, initialize, tools/list (18), tools/call status.');
+  console.log('PASS: host MCP launcher, initialize, tools/list (30), tools/call status.');
 } finally { child.stdin.end(); }

@@ -17,10 +17,10 @@ test('media aliases number images, videos and audio independently without rewrit
   assert.throws(() => compilePrompt('描述', assets, [{ text: '@音频4' }]), /没有连接/);
 });
 
-test('failure and cancellation clear progress, retain server error and stop monitoring', () => {
+test('failure and cancellation clear progress, show public error and stop monitoring', () => {
   const patch = jobPatch(job('failed', { errorMessage: 'Volcengine request failed (400): PrivacyInformation', progress: 80 }));
   assert.equal(patch.status, 'failed');
-  assert.match(patch.error, /PrivacyInformation/);
+  assert.equal(patch.error, '生成错误');
   assert.equal(patch.progress, undefined);
   assert.equal(patch.cost, 8.2);
   assert.equal(needsJobSync(patch), false);

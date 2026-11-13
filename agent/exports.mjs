@@ -32,7 +32,7 @@ export class ExportJobs {
     identifier(projectId);
     check(Array.isArray(items) && items.length > 0 && items.length <= 1000, '一次可打包 1–1000 项素材');
     const unique = new Map();
-    for (const item of items) { identifier(item.id); unique.set(item.id, { id: item.id, name: String(item.name || '素材').slice(0, 150) }); }
+    for (const item of items) { identifier(item.id); unique.set(item.id, { id: item.id, name: item.name ? String(item.name).slice(0, 150) : undefined }); }
     for (const [id, job] of this.jobs) if (Date.now() - job.created > 3600000 && job.state !== 'preparing') this.jobs.delete(id);
     check([...this.jobs.values()].filter((job) => job.state === 'preparing').length < 2 && this.jobs.size < 30, '已有打包任务正在处理，请稍后重试', 429);
     const job = { id: randomUUID(), projectId, state: 'preparing', total: unique.size, done: 0, created: Date.now(), errors: [], entries: [] };
@@ -42,8 +42,8 @@ export class ExportJobs {
   }
   async prepare(job, items) {
     for (const item of items) {
-      try { job.entries.push({ name: item.name, media: await this.ensureArchived(job.projectId, item.id) }); }
-      catch (error) { job.errors.push(`${item.name}：${error.message}`); }
+      try { const media = await this.ensureArchived(job.projectId, item.id); job.entries.push({ name: item.name || media.name || item.id, media }); }
+      catch (error) { job.errors.push(`${item.name || item.id}：${error.message}`); }
       job.done++;
     }
     job.state = job.errors.length ? 'failed' : 'ready';

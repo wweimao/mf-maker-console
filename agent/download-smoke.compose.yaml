@@ -1,0 +1,23 @@
+# Isolated gateway for host CLI/MCP tests. No published ports or production SQLite volume.
+name: mf-download-smoke
+services:
+  gateway:
+    image: local/mf-canvas-agent:latest
+    init: true
+    environment:
+      CANVAS_DISABLE_BACKGROUND: "1"
+    tmpfs:
+      - /data:uid=1000,gid=1000,mode=0700
+    volumes:
+      - local-secrets:/secrets:ro
+    networks: [storage]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+volumes:
+  local-secrets:
+    external: true
+    name: mf-maker-console_local-secrets
+networks:
+  storage:
+    external: true
+    name: mf-maker-console_storage

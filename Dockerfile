@@ -8,6 +8,10 @@ COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 FROM dependencies AS build
+# Host download regression tests import the Agent ZIP implementation. Keep its
+# dependencies build-only; the frontend runtime still ships only its own deps.
+COPY agent/package.json agent/package-lock.json ./agent/
+RUN npm ci --prefix agent --omit=dev --no-audit --no-fund
 COPY . .
 RUN node --test test/*.test.mjs && npx tsc --noEmit && npm run build
 

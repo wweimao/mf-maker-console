@@ -7,6 +7,8 @@ import { Storage } from './storage.mjs';
 import { LocalService } from './service.mjs';
 import { ExportJobs } from './exports.mjs';
 import { MediaPreviews } from './previews.mjs';
+import { CanvasDatabase } from './canvas-db.mjs';
+import { publicErrorFields } from '../lib/generation-errors.mjs';
 
 const token = readFileSync('/secrets/agent-token', 'utf8').trim();
 const session = randomBytes(32).toString('hex');
@@ -14,15 +16,18 @@ const origin = 'http://localhost:3000';
 const storage = new Storage();
 const previews = new MediaPreviews(storage);
 const bridge = new BrowserBridge();
-const service = new LocalService(storage, bridge);
+const database = new CanvasDatabase(process.env.CANVAS_DATABASE || '/data/canvas.sqlite');
+const service = new LocalService(storage, bridge, database);
 await service.init();
 const exports = new ExportJobs((projectId, assetId) => service.ensureArchived(projectId, assetId), (media) => storage.client.getObject(storage.bucket, media.objectKey));
+service.exports = exports;
 const equal = (a, b) => typeof a === 'string' && Buffer.byteLength(a) === Buffer.byteLength(b) && timingSafeEqual(Buffer.from(a), Buffer.from(b));
-const json = (res, status, data) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data)); };
+const json = (res, status, data) => { res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(publicErrorFields(data))); };
 async function body(req) {
   check(req.headers['content-type']?.split(';')[0] === 'application/json', '需要 JSON 请求', 415);
   let size = 0; const chunks = [];
-  for await (const part of req) { size += part.length; check(size <= 16 * 1024 * 1024, '请求超过 16 MB', 413); chunks.push(part); }
+  const limit = req.url === '/local-api/tools/upload_asset' || req.url === '/local-api/bridge/result' ? 30 * 1024 * 1024 : 16 * 1024 * 1024;
+  for await (const part of req) { size += part.length; check(size <= limit, '请求超过大小限制', 413); chunks.push(part); }
   try { return JSON.parse(Buffer.concat(chunks).toString()); } catch { check(false, 'JSON 格式无效'); }
 }
 function proxy(req, res) {
@@ -52,11 +57,16 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/local-api/status' && req.method === 'GET') return json(res, 200, await service.tool('status'));
     if (url.pathname === '/local-api/bridge/poll' && req.method === 'POST') {
       check(!isAgent, '仅画布页面可执行浏览器任务', 403);
-      const input = await body(req); return json(res, 200, { commands: bridge.poll(input.clientId, input.projectId) });
+      const input = await body(req); return json(res, 200, { commands: bridge.poll(input.clientId, input.projectId, input.canvasId, input.backgroundCanvases, input.uploads, input.metadata) });
     }
     if (url.pathname === '/local-api/bridge/result' && req.method === 'POST') {
       check(!isAgent, '仅画布页面可回报浏览器任务', 403);
       const input = await body(req); bridge.complete(input.clientId, input); return json(res, 200, { ok: true });
+    }
+    const dismissArchives = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/archive-errors\/dismiss$/);
+    if (dismissArchives && req.method === 'POST') {
+      check(isAgent, '移出失败归档需要本机 Agent 凭据', 403);
+      return json(res, 200, await service.dismissArchiveErrors(dismissArchives[1], await body(req)));
     }
     const exportRoute = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/exports(?:\/([\w-]+)(\/file)?)?$/);
     if (exportRoute) {
@@ -74,13 +84,25 @@ const server = http.createServer(async (req, res) => {
       }
       check(false, '不支持的打包请求', 405);
     }
+    const canvasChanges = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/canvases\/([\w-]+)\/(patch|changes|batch|generate)$/);
+    if (canvasChanges) {
+      const [, projectId, canvasId, action] = canvasChanges;
+      if (['batch', 'generate'].includes(action) && req.method === 'POST') return json(res, 200, await service.tool(action === 'batch' ? 'canvas_batch' : 'canvas_generate', { ...await body(req), projectId, canvasId }));
+      if (action === 'changes' && req.method === 'GET') return json(res, 200, database.changes(projectId, canvasId, url.searchParams.get('after')));
+      if (action === 'patch' && req.method === 'POST') {
+        const result = database.patch(projectId, canvasId, await body(req));
+        service.queueCanvasMedia(projectId, database.get(projectId, canvasId)?.canvas);
+        return json(res, 200, result);
+      }
+      check(false, '不支持的画布变更请求', 405);
+    }
     const canvases = url.pathname.match(/^\/local-api\/projects\/([\w-]+)\/canvases(?:\/([\w-]+))?$/);
     if (canvases) {
       const [, projectId, canvasId] = canvases; identifier(projectId);
       if (!canvasId && req.method === 'GET') return json(res, 200, await service.listCanvases(projectId));
       if (canvasId) {
         identifier(canvasId);
-        if (req.method === 'GET') return json(res, 200, await storage.get(service.canvasKey(projectId, canvasId)));
+        if (req.method === 'GET') return json(res, 200, await service.getCanvas(projectId, canvasId));
         if (req.method === 'PUT') return json(res, 200, await service.saveCanvas(projectId, await body(req), canvasId));
         if (req.method === 'DELETE') {
           check(isAgent, '删除空画布需要本机 Agent 凭据', 403);
@@ -96,7 +118,7 @@ const server = http.createServer(async (req, res) => {
     check(match, '接口不存在', 404);
     const [, projectId, action, assetId, mediaAction] = match; identifier(projectId);
     if (action === 'canvas') {
-      if (req.method === 'GET') return json(res, 200, await storage.get(`projects/${projectId}/canvas.json`));
+      if (req.method === 'GET') return json(res, 200, await service.getCanvas(projectId));
       if (req.method === 'PUT') return json(res, 200, await service.saveCanvas(projectId, await body(req)));
     }
     if (action === 'archive' && req.method === 'POST') return json(res, 202, await service.queueArchive(projectId, (await body(req)).assetId));
@@ -126,10 +148,15 @@ const server = http.createServer(async (req, res) => {
       await pipeline(stream, res); return;
     }
     check(false, '不支持的请求方式', 405);
-  } catch (error) { if (!res.headersSent) json(res, error.status || 500, { error: error.message }); else res.destroy(); }
+  } catch (error) { if (!res.headersSent) json(res, error.status || 500, { error: error.message, conflicts: error.conflicts }); else res.destroy(); }
 });
 server.requestTimeout = 180000;
 server.listen(3000, '0.0.0.0', () => console.log('Local canvas gateway ready.'));
-setInterval(() => { void service.tick().catch(() => {}); }, 10000).unref();
-setInterval(() => { void service.archiveTick().catch(() => {}); }, 2000).unref();
-setInterval(() => { void service.syncNodes().catch(() => {}); }, 2000).unref();
+if (process.env.CANVAS_DISABLE_BACKGROUND !== '1') {
+  setInterval(() => { void service.tick().catch(() => {}); }, 10000).unref();
+  setInterval(() => { void service.archiveTick().catch(() => {}); }, 2000).unref();
+  setInterval(() => { void service.syncNodes().catch(() => {}); }, 2000).unref();
+  setInterval(() => { void service.snapshotTick(); }, 30000).unref();
+  setInterval(() => { void service.databaseBackupTick(); }, 15 * 60000).unref();
+  void service.databaseBackupTick();
+}

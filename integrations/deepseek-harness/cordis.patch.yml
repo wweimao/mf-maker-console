@@ -10,7 +10,8 @@
           - 'C:/Users/ZJ250701/Documents/AI proxy/mf-maker-console/scripts/agent.mjs'
           - mcp
         cwd: 'C:/Users/ZJ250701/Documents/AI proxy/mf-maker-console'
-        toolCallTimeoutMs: 120000
+        # Up to 3 min archive preparation + 30 min streamed download.
+        toolCallTimeoutMs: 1980000
         failOnStartupError: false
         reconnect:
           enabled: true

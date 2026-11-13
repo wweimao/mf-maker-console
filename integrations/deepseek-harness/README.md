@@ -8,6 +8,8 @@
 
 详细教学新增[节点排布与连线作业本](skills/mf-canvas-create/references/node-workbook.md)、[图片提示词完整案例](skills/ai-short-video-image-prompt/references/prompt-examples.md)、[视频提示词完整案例](skills/ai-short-video-video-prompt/references/prompt-examples.md)。整期制作的Skill会要求读取这些文件：五列两排、贴近上一期、超清集中、直接入边、真实@编号、逐步工具调用都有示例。152仅是已完成案例，不授权再次执行或沿用其坐标、素材ID和费用。
 
+Hermes 等 Agent 的独立操作指南见[Hermes 影流画布使用指南](../../Hermes-影流画布使用指南.md)；需要判断询问、停止、正式分组与批量移动边界时，也可读取 Skill 的[操作边界参考](skills/mf-canvas-create/references/operation-boundaries.md)。
+
 已针对本机 Harness `0.1.5-rc.2` 的 web profile 配置；官方开发预览版升级后请重新检查兼容性。
 
 ## 本机安装位置
@@ -23,7 +25,7 @@ web profile 已有 skill-filesystem 和 MCP 客户端依赖，无需重复安装
 
 ## 使用
 
-保持 Docker 运行，在 Chrome 打开已登录的公司站点以及 http://localhost:3000/，保持目标公司项目连接。Agent 的目标画布可与网页当前观看的画布不同。
+保持 Docker 运行。事务网关2.0（status.canvasStorage=sqlite）中，CLI/MCP可直接读写已保存画布，浏览器无需打开。实时公司接口、素材上传和生成仍需Chrome中的公司登录连接。Agent的项目和画布始终显式指定。并发、批量事务和备份说明见 [../../TRANSACTIONAL-CANVAS.md](../../TRANSACTIONAL-CANVAS.md)。
 
 在 http://127.0.0.1:3080/ 对 Agent 说：
 
@@ -45,7 +47,9 @@ web profile 已有 skill-filesystem 和 MCP 客户端依赖，无需重复安装
 
 > 用 ai-short-video-video-prompt，把这张图写成 5 秒图生视频提示词，先只给文本。
 
-工具前缀为 `mcp__mf_canvas__`，共 18 个工具。先用 projects 实时核对中文项目名，再用 canvases 核对画布名；历史名称对应表在 Skill 的 references/projects.md。创建节点不计费，canvas_generate 会按公司项目计费。图片生成后留在原节点，不额外创建结果节点。视频超清使用 videoUpscale 节点，操作说明见 Skill 的 references/video-upscale.md；jobs 支持 video_super_resolution。音频可以作为参考，不提供音频生成接口。
+工具前缀为 `mcp__mf_canvas__`，下载版2.1共29个工具。先用 projects 实时核对中文项目名，再用 canvases 核对画布名；历史名称对应表在 Skill 的 references/projects.md。创建节点不计费，canvas_generate 会按公司项目计费。图片生成后留在原节点，不额外创建结果节点。视频超清使用 videoUpscale 节点，操作说明见 Skill 的 references/video-upscale.md；jobs 支持 video_super_resolution。音频可以作为参考，不提供音频生成接口。
+
+新增 `download_asset` 单文件下载及 `download_zip` 素材列表/节点/真分组打包，提供本机绝对文件路径 outputPath；已有文件不覆盖。使用方式与验收规则见[下载参考](skills/mf-canvas-create/references/downloads.md)。源和本机 Skill 已加入下载路由；Harness MCP 超时调为33分钟以容纳大文件（工具自身默认下载超时10分钟，最大30分钟）。其他模型/账户配置未改。切换网关后重连 MCP 即可发现新工具，网页下载设置不变。
 
 ## 验证
 
@@ -54,9 +58,9 @@ node scripts/check-agent.mjs
 python -X utf8 C:/Users/ZJ250701/.codex/skills/.system/skill-creator/scripts/quick_validate.py C:/Users/ZJ250701/.dsh/skills/mf-canvas-create
 ```
 
-第一条验证本机 MCP 的 18 个工具及只读 status 调用。第二条验证 Skill 文件格式。以上检查不会调用模型、付费生成或更改现有画布；Harness 当前会话中的实际工具显示还需在网页内确认。
+第一条验证本机 MCP 的29个工具及只读 status 调用。第二条验证 Skill 文件格式。以上检查不会调用模型、付费生成或更改现有画布；Harness 当前会话中的实际工具显示还需在网页内确认。`node scripts/check-downloads.mjs` 另验证真实主机 CLI/MCP 落盘，使用随机微型测试媒体并清理，不操作用户画布。
 
-MCP 能连接不代表 Chrome 桥接已连接。status 的 browserConnected=false 时需打开/刷新 Chrome 画布；MinIO 归档错误应单独排查，勿重复生成。
+MCP能连接不代表公司接口可用。browserConnected=false时，已保存画布的本机编辑仍可继续；需要公司模型/素材/上传/生成时再恢复Chrome连接。MinIO归档错误单独排查，勿重复生成。
 
 ## 迁移和移除
 

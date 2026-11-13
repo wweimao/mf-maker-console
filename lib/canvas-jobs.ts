@@ -1,10 +1,11 @@
 import type { GenerationJob } from './mf-maker-api';
+import { publicGenerationError, isReviewError } from './generation-errors.mjs';
 
 export function jobPatch(job: GenerationJob) {
   const common = { jobId: job.id, agentPending: false, cost: job.parameters?.billing?.costYuan, progress: undefined as number | undefined, error: undefined as string | undefined };
-  if (job.status === 'failed' || job.status === 'cancelled') return { ...common, status: 'failed' as const, subtitle: job.status === 'cancelled' ? '任务已取消' : '生成失败', error: job.errorMessage || job.statusMessage || '任务未完成' };
+  if (job.status === 'failed' || job.status === 'cancelled') return { ...common, status: 'failed' as const, subtitle: job.status === 'cancelled' ? '任务已取消' : '生成失败', error: publicGenerationError(job.errorMessage || job.statusMessage || '任务未完成') as string };
   if (job.status === 'succeeded') return { ...common, status: 'succeeded' as const, subtitle: '任务已完成', progress: 100, mediaDeleted: false, outputAssetId: job.outputAssetId || undefined, outputUrl: job.outputAsset?.url, outputAssetType: job.outputAsset?.type || (job.type === 'video_super_resolution' ? 'video' : job.type) };
-  return { ...common, status: 'running' as const, subtitle: job.statusMessage || (job.status === 'pending' ? '正在排队' : '正在生成'), progress: job.progress ?? undefined };
+  return { ...common, status: 'running' as const, subtitle: isReviewError(job.statusMessage) ? '任务处理中' : job.statusMessage || (job.status === 'pending' ? '正在排队' : '正在生成'), progress: job.progress ?? undefined };
 }
 
 /** Accept existing array responses and cursor-paginated lists without losing older jobs. */

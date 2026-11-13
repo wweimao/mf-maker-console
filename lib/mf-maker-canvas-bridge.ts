@@ -1,3 +1,5 @@
+import { publicGenerationError, publicErrorFields } from './generation-errors.mjs';
+
 type BridgeRequest = {
   action: 'ping' | 'api' | 'upload' | 'download';
   path?: string;
@@ -35,8 +37,8 @@ export function requestMakerBridge<T>(request: BridgeRequest, timeoutMs = 1600):
       if (event.source !== window || event.origin !== window.location.origin || response?.source !== 'mf-maker-canvas' || response.direction !== 'response' || response.requestId !== requestId) return;
       window.clearTimeout(timer);
       window.removeEventListener('message', onMessage);
-      if (response.ok) resolve(response.data as T);
-      else reject(new Error(response.error || 'MF-Maker 请求失败'));
+      if (response.ok) resolve(publicErrorFields(response.data) as T);
+      else reject(new Error(publicGenerationError(response.error || 'MF-Maker 请求失败')));
     }
 
     window.addEventListener('message', onMessage);

@@ -64,11 +64,11 @@ try {
     await assert.rejects(storage.archive(projectId, { id: 'bad', projectId, type: 'image' }, 'http://169.254.169.254/latest/meta-data/'), /允许/);
   } finally { await new Promise((resolve) => source.close(resolve)); }
   const client = new Client({ name: 'smoke-test', version: '1.0.0' });
-  const transport = new StdioClientTransport({ command: process.execPath, args: ['/app/mcp.mjs'], stderr: 'pipe' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: ['/app/agent/mcp.mjs'], stderr: 'pipe' });
   await client.connect(transport);
   try {
     const tools = await client.listTools();
-    assert.equal(tools.tools.length, 18);
+    assert.equal(tools.tools.length, 30);
     assert(tools.tools.some((tool) => tool.name === 'canvas_generate'));
     assert(tools.tools.some((tool) => tool.name === 'generate_video'));
     assert(tools.tools.find((tool) => tool.name === 'canvas_create_node').inputSchema.properties.kind.enum.includes('videoUpscale'));
@@ -76,7 +76,7 @@ try {
     const status = await client.callTool({ name: 'status', arguments: {} });
     assert.equal(status.isError, undefined); assert.match(status.content[0].text, /ready/);
   } finally { await client.close(); }
-  console.log('PASS: MinIO versioned JSON, meaningful canvas conflicts, idempotent saves, ZIP export, media download/archive/readback, byte ranges, blocked unknown media hosts, authentication, MCP handshake, 18 tools and status. No paid tasks.');
+  console.log('PASS: versioned JSON, meaningful canvas conflicts, idempotent saves, ZIP export, media download/archive/readback, byte ranges, blocked unknown media hosts, authentication, MCP handshake, 30 tools and status. No paid tasks.');
 } finally {
   // Remove only versions created in this random diagnostic namespace.
   for await (const object of storage.client.listObjects(storage.bucket, prefix, true, { IncludeVersion: true })) {

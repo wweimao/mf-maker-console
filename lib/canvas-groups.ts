@@ -53,6 +53,10 @@ export function ungroupSelection<N extends Groupable>(nodes: N[], groupIds: Set<
   return nodes.filter((node) => !groupIds.has(node.id)).map((node) => {
     if (!node.parentId || !groupIds.has(node.parentId)) return node;
     const position = absolutePosition(node, nodes);
-    return { ...node, parentId: undefined, extent: undefined, expandParent: undefined, position, selected: true };
+    let parent = nodes.find(n => n.id === node.parentId);
+    const seen = new Set<string>();
+    while (parent && groupIds.has(parent.id) && !seen.has(parent.id)) { seen.add(parent.id); parent = nodes.find(n => n.id === parent!.parentId); }
+    const origin = parent ? absolutePosition(parent, nodes) : { x: 0, y: 0 };
+    return { ...node, parentId: parent?.id, extent: undefined, expandParent: parent ? true : undefined, position: { x: position.x - origin.x, y: position.y - origin.y }, selected: true };
   }) as N[];
 }

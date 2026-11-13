@@ -59,8 +59,9 @@ test('generated image connects as first frame of video', () => {
 });
 test('canvas commands route only to the pinned tab and specified project', async () => {
   const b = new BrowserBridge(); b.poll('tab1', 'p1'); b.poll('tab2', 'p1'); b.poll('tab3', 'p2');
-  assert.throws(() => b.request('/local-canvas/p3'), /指定项目/);
-  const pending = b.request('/local-canvas/p1');
+  const init = { method: 'POST', body: JSON.stringify({ canvasId: 'default' }) };
+  assert.throws(() => b.request('/local-canvas/p3', init), /指定项目/);
+  const pending = b.request('/local-canvas/p1', init);
   assert.deepEqual(b.poll('tab3', 'p2'), []); assert.deepEqual(b.poll('tab2', 'p1'), []);
   const [cmd] = b.poll('tab1', 'p1'); b.complete('tab1', { id: cmd.id, ok: true, data: 'ok' });
   assert.equal(await pending, 'ok');
@@ -82,7 +83,7 @@ test('node service validates, claims, submits once and writes successful result 
     throw new Error(`unexpected ${path}`);
   } };
   const service = new LocalService(store, bridge);
-  const input = { projectId: 'p1', nodeId: 'image', requestId: 'req1', confirmPaid: true, expectedRevision: await canvasRevision(canvas) };
+  const input = { projectId: 'p1', canvasId: 'default', nodeId: 'image', requestId: 'req1', confirmPaid: true, expectedRevision: await canvasRevision(canvas) };
   const job = await service.generateNode(input); assert.equal(job.state, 'submitted');
   await service.syncNodes(); assert.equal(canvas.nodes[1].data.outputAssetId, 'out1'); assert.equal(canvas.nodes.length, 2);
   await service.generateNode(input); assert.equal(posts, 1);

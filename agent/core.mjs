@@ -114,32 +114,47 @@ export class BrowserBridge {
   canvasOwners = new Map();
   lastSeen = 0;
   get connected() { return Date.now() - this.lastSeen < 15000; }
-  hasCanvas(projectId) { return [...this.clients.values()].some((c) => c.projectId === projectId && Date.now() - c.seen < 15000); }
+  hasUpload() { return [...this.clients.values()].some(c => c.uploads && Date.now() - c.seen < 15000); }
+  hasCanvas(projectId) { return [...this.clients.values()].some((c) => (c.projectId === projectId || c.backgroundCanvases) && Date.now() - c.seen < 15000); }
+  canvasOwner(projectId, canvasId) {
+    const key = JSON.stringify([projectId, canvasId]);
+    const rank = (client) => client.projectId === projectId && client.canvasId === canvasId ? 0 : client.projectId === projectId ? 1 : 2;
+    const candidates = [...this.clients].filter(([, c]) => Date.now() - c.seen < 15000 && (c.projectId === projectId || c.backgroundCanvases));
+    const best = Math.min(...candidates.map(([, c]) => rank(c)));
+    const previousId = this.canvasOwners.get(key);
+    const previous = candidates.find(([id]) => id === previousId);
+    const chosen = previous && rank(previous[1]) === best ? previousId : candidates.find(([, c]) => rank(c) === best)?.[0];
+    if (chosen) this.canvasOwners.set(key, chosen);
+    else this.canvasOwners.delete(key);
+    return chosen;
+  }
   request(path, init) {
     check(this.connected, '请在已安装插件的 Chrome 中打开并保持本地画布、公司网站登录页面', 503);
     check(this.commands.size < 80, '浏览器请求队列已满，请稍候', 429);
     const canvasProject = path.startsWith('/local-canvas/') ? path.slice('/local-canvas/'.length) : null;
-    if (canvasProject) check(this.hasCanvas(canvasProject), '请在 Chrome 本地画布打开指定项目，再让 Agent 操作节点', 409);
+    const uploadProject = path.startsWith('/local-upload/') ? identifier(path.slice('/local-upload/'.length)) : null;
+    const metadataRequest = path.startsWith('/local-metadata/');
+    if (metadataRequest) check([...this.clients.values()].some(c => c.metadata && Date.now() - c.seen < 15000), '请刷新画布以启用视频尺寸读取', 409);
+    if (uploadProject) check(this.hasUpload(), '请刷新本地画布，以启用 Agent 上传接口', 409);
+    const canvasId = canvasProject ? identifier(JSON.parse(init?.body || '{}').canvasId) : null;
+    if (canvasProject) check(this.hasCanvas(canvasProject), '请刷新并保持新版 Chrome 本地画布打开，或打开指定项目', 409);
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => {
         this.commands.delete(id);
         reject(Object.assign(new Error(init?.method === 'POST' ? '提交响应丢失，结果未知；请核对后台任务，勿用新 requestId 自动重试' : '浏览器连接超时'), { status: 504, uncertain: true }));
       }, init?.method === 'POST' ? 120000 : 45000);
-      this.commands.set(id, { id, path, init, canvasProject, resolve, reject, timer, owner: null });
+      this.commands.set(id, { id, path, init, canvasProject, canvasId, uploadProject, metadataRequest, resolve, reject, timer, owner: null });
     });
   }
-  poll(clientId, projectId) {
+  poll(clientId, projectId, canvasId = 'default', backgroundCanvases = false, uploads = false, metadata = false) {
     identifier(clientId); this.lastSeen = Date.now();
-    if (projectId) { identifier(projectId); this.clients.set(clientId, { projectId, seen: Date.now() }); }
+    if (projectId) { identifier(projectId); identifier(canvasId); this.clients.set(clientId, { projectId, canvasId, backgroundCanvases: backgroundCanvases === true, uploads: uploads === true, metadata: metadata === true, seen: Date.now() }); }
     for (const [id, client] of this.clients) if (Date.now() - client.seen > 120000) this.clients.delete(id);
-    if (projectId) {
-      const owner = this.clients.get(this.canvasOwners.get(projectId));
-      if (!owner || owner.projectId !== projectId || Date.now() - owner.seen >= 15000) this.canvasOwners.set(projectId, clientId);
-    }
+    for (const [key, owner] of this.canvasOwners) if (!this.clients.has(owner)) this.canvasOwners.delete(key);
     const result = [];
     const capacity = Math.max(0, 4 - [...this.commands.values()].filter((command) => command.owner === clientId).length);
-    for (const command of this.commands.values()) if (!command.owner && (!command.canvasProject || (command.canvasProject === projectId && this.canvasOwners.get(projectId) === clientId)) && result.length < capacity) {
+    for (const command of this.commands.values()) if (!command.owner && (!command.metadataRequest || this.clients.get(clientId)?.metadata) && (!command.uploadProject || this.clients.get(clientId)?.uploads) && (!command.canvasProject || this.canvasOwner(command.canvasProject, command.canvasId) === clientId) && result.length < capacity) {
       command.owner = clientId; result.push({ id: command.id, path: command.path, init: command.init });
     }
     return result;

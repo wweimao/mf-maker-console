@@ -140,7 +140,8 @@ test('agent target is resolved per project and never inferred from the visible c
   assert.deepEqual((await service.tool('canvases', { projectId: 'p1' })).items.map((item) => item.title), ['原画布', '画布 2']);
   await service.tool('canvas_set_target', { projectId: 'p1', canvasId: 'canvas2' });
   assert.equal((await service.tool('canvases', { projectId: 'p1' })).targetCanvasId, 'canvas2');
-  assert.equal((await service.tool('canvas_read', { projectId: 'p1' })).canvasId, 'canvas2');
+  await assert.rejects(service.tool('canvas_read', { projectId: 'p1' }), /明确提供 canvasId/);
+  assert.equal((await service.tool('canvas_read', { projectId: 'p1', canvasId: 'canvas2' })).canvasId, 'canvas2');
   assert.equal(commands.at(-1).canvasId, 'canvas2');
   assert.equal((await service.tool('canvas_read', { projectId: 'p1', canvasId: 'default' })).canvasId, 'default');
   assert.equal((await service.tool('canvases', { projectId: 'p2' })).targetCanvasId, 'default');
